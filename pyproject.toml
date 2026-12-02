@@ -4,7 +4,14 @@ version = "0.1.0"
 description = "Company / lead data scraper for NextUp Recruitment"
 requires-python = ">=3.10"
 dependencies = [
-    "httpx>=0.27",
+    # h2 extra: every real Chrome offers HTTP/2 in its ALPN, so a Chrome
+    # User-Agent negotiating HTTP/1.1 contradicts itself for free.
+    "httpx[http2]>=0.27",
+    # Borrows a real Chrome TLS/JA3 and HTTP/2 fingerprint. Python's OpenSSL
+    # emits a cipher and extension order no browser produces, and WAFs hash
+    # that during the handshake — before any header is read. Ships an abi3
+    # wheel, and scrapbot.transport falls back to httpx if it is unavailable.
+    "curl_cffi>=0.7",
     "selectolax>=0.3.21",
     "playwright>=1.44",
     "fastapi>=0.111",

@@ -51,6 +51,12 @@ CONTACT_CSV_COLUMNS = [
     "last_seen",
     "departed",
     "departed_at",
+    # Joined from the school store on ``school_domain``, not scraped and not
+    # stored on the person — same reasoning as ``sport_canonical`` above. A
+    # coach's division belongs to their institution, so copying it onto 82,000
+    # people would leave every one of them holding last season's tier the day a
+    # school moves up. The writer fills it in; see ``storage.write_csv``.
+    "division",
 ]
 
 
@@ -150,7 +156,11 @@ def normalize_division(value: str) -> str:
         # source lists and ended up stored as "NJCAA DI; NJCAA DII" — a value
         # no filter matched. One "NJCAA" per college is the honest shape.
         return "NJCAA"
-    return token if token.startswith("D") else f"D{token}"
+    token = token if token.startswith("D") else f"D{token}"
+    # The tiers are stored in roman numerals, so "d3" normalised to "D3" and
+    # matched nothing at all — a filter that silently returns an empty set,
+    # spelled the way this function's own docstring invites you to spell it.
+    return {"D1": "DI", "D2": "DII", "D3": "DIII"}.get(token, token)
 
 
 def _utcnow() -> str:
@@ -412,6 +422,17 @@ class School:
     # --- bookkeeping, not part of the origin schema ---
     athletics_domain: str | None = None
     website: str | None = None
+    domain_aliases: list[str] = field(default_factory=list)
+    """Other hosts that are this same institution.
+
+    ``Contact.school_domain`` is whatever host the coaches run actually
+    fetched, and that is regularly neither of the two fields above: 58 George
+    Fox coaches came off ``athletics.georgefox.edu`` while the NCAA directory
+    still lists ``gfubruins.com``. A school moves its athletics site, or the
+    directory records the campus domain and the coaches came off the athletics
+    one — either way the exact-host join misses, and the division column of
+    every one of those rows exports blank. These are the hosts that miss.
+    """
     ncaa_org_id: int | None = None
     association: str | None = None
     """NCAA / NAIA / NJCAA. Part of the identity: Cottey College and Marian
@@ -442,6 +463,29 @@ class School:
     @property
     def sublabel(self) -> str:
         return self.conference or ""
+
+    @property
+    def hosts(self) -> list[str]:
+        """Every host that identifies this institution, most specific first.
+
+        The single answer to "is this coach one of ours?". Both the dashboard's
+        division join and the coaches source's name lookup went through their
+        own copy of ``(athletics_domain, website)``, so an alias added for one
+        would have been invisible to the other.
+        """
+        # Deferred: sources.website imports this module, so importing it at
+        # module level would close the cycle.
+        from .sources.website import normalize_domain
+
+        out: dict[str, None] = {}
+        for host in (
+            self.athletics_domain,
+            normalize_domain(self.website or ""),
+            *self.domain_aliases,
+        ):
+            if host:
+                out.setdefault(host, None)
+        return list(out)
 
     # The runner logs emails/phones for every record type; a school has none.
     @property
@@ -508,6 +552,16 @@ class School:
             **merged.academicData,
             **{k: v for k, v in other.academicData.items() if v},
         }
+        merged.domain_aliases = _union(merged.domain_aliases, other.domain_aliases)
+        # A college that moves its athletics site keeps answering on the old
+        # host for years, and every contact already stored points at it. The
+        # directory refresh that records the move must demote the old host, not
+        # drop it, or it silently orphans them from their own division.
+        if self.athletics_domain and merged.athletics_domain != self.athletics_domain:
+            merged.domain_aliases = _union(merged.domain_aliases, [self.athletics_domain])
+        merged.domain_aliases = [
+            host for host in merged.domain_aliases if host != merged.athletics_domain
+        ]
         merged.notes = _union(merged.notes, other.notes)
         merged.source = other.source or merged.source
         merged.first_seen = min(merged.first_seen, other.first_seen)
