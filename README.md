@@ -18,7 +18,73 @@ pip install -e .
 playwright install chromium chromium-headless-shell
 ```
 
+On a Linux VM, add the shared libraries Chromium links against — a bare
+container image has none of them and the launch fails on a missing `.so`:
+
+```bash
+playwright install-deps chromium
+```
+
 Optional, for the test suite: `pip install -e ".[dev]"` then `pytest`.
+
+## Not getting blocked
+
+The fetcher's job is to be indistinguishable from a browser, and most of that
+happens below the headers. In rough order of how much each one buys:
+
+| Lever | Where |
+| --- | --- |
+| Chrome TLS/JA3 + HTTP/2 fingerprint via `curl_cffi` | `scrapbot/transport.py` |
+| One stable identity per host (UA, locale, timezone, client hints) | `scrapbot/profiles.py` |
+| Cookies carried back from a solved challenge to the HTTP path | `Fetcher._adopt_cookies` |
+| Per-host delay, backoff on pushback, `Retry-After` cooldowns | `Fetcher._throttle` |
+| Residential proxy | `SCRAPBOT_PROXY` |
+
+A WAF hashes the TLS handshake before it reads a single header, so Python's
+OpenSSL gives the crawler away no matter how good its headers are. `curl_cffi`
+is what fixes that, and it is a hard dependency for exactly that reason — if it
+is missing the crawler still runs on `httpx` and says so in the log, but it
+will lose more pages.
+
+Rotation belongs *between* hosts, never within one. The requests to a single
+host share a pooled keep-alive connection, so changing User-Agent per request
+means one TCP connection introducing itself under several names — a sharper
+signal than never rotating at all.
+
+Not every refusal is worth a browser. A Cloudflare interstitial is — that is
+what `render=auto` is for. **AWS WAF Bot Control**, served through CloudFront as
+a 405 titled "Human Verification", is not: measured against a sample of these
+hosts, the challenge script runs to completion and does issue a valid
+`aws-waf-token`, and the request is still refused under an impersonated TLS
+handshake, under headless Chrome with stealth, and under a real headful Chrome.
+Bot Control scores the client address, not the browser. The fetcher recognises
+that one interstitial by the globals its script defines and skips the render, so
+a 650-site run doesn't spend hundreds of launches rediscovering it; the run
+report names the cause and the remedy. `scrapbot stats` counts these separately
+as `waf_blocked`.
+
+When a run still comes back blocked, the remaining variable is usually the IP.
+Datacenter ASNs carry a standing reputation penalty that no fingerprint work
+overcomes, so a VM run against WAF-fronted hosts wants a residential endpoint:
+
+```powershell
+$env:SCRAPBOT_PROXY = "http://user:pass@residential.example:8000"
+```
+
+Useful knobs, all `SCRAPBOT_`-prefixed: `IMPERSONATE=0` forces the plain httpx
+transport when you need to tell whether impersonation is at fault,
+`INSECURE_SSL_FALLBACK=0` refuses hosts whose certificate chain doesn't build
+(common on `.edu`, where the intermediate is simply not served), `RENDER` is
+`never` / `auto` / `always`, and `PROXY` applies to both the HTTP and browser
+paths.
+
+Diagnose before tuning — `blocked`, `network` and `no_directory` are three
+different problems and only the first is about fingerprinting:
+
+```powershell
+scrapbot stats                      # per-site outcomes
+cat data/runs/<run-id>/failed.txt   # what failed, and why
+```
 
 ## Use
 
@@ -40,6 +106,12 @@ scrapbot seeds --out seeds/schools.txt --division I   # -> athletics hosts
 # people, not companies: athletics staff directories, one record per person
 scrapbot run coaches --seeds seeds/schools.txt
 scrapbot run coaches --sites goduke.com --coaches-only
+
+# a coach is joined to their division by hostname, and a college whose coaches
+# were scraped from a host the athletics directory does not list exports a
+# blank division. This asks each unclaimed host which school it belongs to.
+scrapbot resolve-domains --dry-run                    # report, write nothing
+scrapbot resolve-domains
 
 # see what you have
 scrapbot stats

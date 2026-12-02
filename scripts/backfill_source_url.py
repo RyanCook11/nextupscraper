@@ -16,7 +16,12 @@ Two sources fill them in, both already on disk:
   imported row came from, matched on school name and state the same way the
   import matched them in the first place.
 
-Anything neither source covers is left blank and reported.
+Anything neither source covers falls back to another row at the same host, and
+then to ``https://<host>/`` — never to a path on disk. ``source_url`` is shown
+as a link, so it holds web URLs only; a run parsed from ``--manual-dir`` names
+the saved file it read, which is right for the run report and useless as a
+source link, and rows that picked one up from an earlier backfill are repaired
+here.
 
     python scripts/backfill_source_url.py            # report
     python scripts/backfill_source_url.py --apply    # rewrite, keeping a .bak
@@ -31,7 +36,10 @@ import shutil
 import sys
 from pathlib import Path
 
-from openpyxl import load_workbook
+try:
+    from openpyxl import load_workbook
+except ModuleNotFoundError:  # the workbook is one of several sources, not a hard
+    load_workbook = None     # dependency — without it the rest still runs
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -41,6 +49,11 @@ from scrapbot.storage import ContactStore, StoreLock  # noqa: E402
 
 WORKBOOK = "Men_s_Basketball_Coaches_Database__April_2026_.xlsx"
 SHEETS = ["DI", "DII", "DIII", "JuCo", "NAIA"]
+
+
+def is_web_url(value: str | None) -> bool:
+    """True for the only shape ``source_url`` is allowed to hold: a web link."""
+    return bool(value) and str(value).strip().lower().startswith(("http://", "https://"))
 
 
 def urls_from_runs(settings: Settings) -> dict[str, str]:
@@ -56,10 +69,12 @@ def urls_from_runs(settings: Settings) -> dict[str, str]:
             # Only a run that found people knows the page they came from; a
             # failure's url is whatever was tried last.
             #
-            # A manual run records the saved file it parsed rather than a URL.
-            # That is still where the row came from — and for a blocked host it
-            # is the only provenance there is — so it is kept as written.
-            if host and url and row.get("people"):
+            # A manual run records the saved file it parsed — "data\manual\...
+            # \page.html" — which is right for the run report but wrong here:
+            # source_url is shown as a link and is meant to answer "where on
+            # the web did this row come from". A path on one operator's disk
+            # answers that for nobody, so only web URLs are taken.
+            if host and url and row.get("people") and is_web_url(url):
                 out[host] = url
     return out
 
@@ -67,7 +82,7 @@ def urls_from_runs(settings: Settings) -> dict[str, str]:
 def urls_from_workbook(path: Path) -> dict[tuple[str, str], str]:
     """``(normalised school, state) -> team page`` from the coaches database."""
     out: dict[tuple[str, str], str] = {}
-    if not path.exists():
+    if load_workbook is None or not path.exists():
         return out
     wb = load_workbook(path, read_only=True, data_only=True)
     for sheet in SHEETS:
@@ -106,7 +121,7 @@ def main() -> int:
     store = ContactStore(settings).load()
     contacts = list(store.leads.values())
 
-    from_runs = from_book = already = missing = 0
+    from_runs = from_book = from_peers = from_host = already = repaired = missing = 0
     unresolved: collections.Counter = collections.Counter()
 
     # The workbook is keyed on school + state; a contact carries no state, so
@@ -115,10 +130,21 @@ def main() -> int:
     for (name, _state), url in by_school.items():
         book_by_name[name].add(url)
 
+    # A host scraped both from a saved page and from the live site has peers
+    # holding the real directory URL. That page is a better answer than the
+    # host root, so the commonest one at the host stands in for the file path.
+    peers: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
     for contact in contacts:
-        if contact.source_url:
+        if is_web_url(contact.source_url) and contact.school_domain:
+            peers[contact.school_domain][contact.source_url] += 1
+
+    for contact in contacts:
+        if is_web_url(contact.source_url):
             already += 1
             continue
+        if contact.source_url:
+            # A local file path left by an earlier --manual-dir backfill.
+            repaired += 1
 
         # The workbook's "Landing pages" is the men's basketball page itself —
         # https://aamusports.com/sports/mens-basketball — which is a more exact
@@ -141,6 +167,15 @@ def main() -> int:
             # Nothing better on record — the school's own team page still says
             # more about the source than nothing at all.
             url, from_book = exact, from_book + 1
+        elif peers.get(contact.school_domain):
+            url = peers[contact.school_domain].most_common(1)[0][0]
+            from_peers += 1
+        elif contact.school_domain:
+            # Last resort, and only ever the host the page was saved under:
+            # the exact directory path is not on record, but the school's own
+            # site is still true and still opens to something a person can use.
+            url = f"https://{contact.school_domain}/"
+            from_host += 1
 
         if url:
             if args.apply:
@@ -150,9 +185,12 @@ def main() -> int:
             unresolved[contact.school_domain] += 1
 
     print(f"\n{len(contacts)} contact(s) in {settings.contacts_path}")
-    print(f"  already had one          : {already}")
+    print(f"  already had a web URL    : {already}")
+    print(f"  held a local file path   : {repaired}")
     print(f"  filled from run reports  : {from_runs}")
     print(f"  filled from the workbook : {from_book}")
+    print(f"  filled from same-host row: {from_peers}")
+    print(f"  fell back to the host    : {from_host}")
     print(f"  still blank              : {missing}")
 
     if unresolved:
@@ -163,7 +201,7 @@ def main() -> int:
     if not args.apply:
         print("\nreport only — nothing written. Re-run with --apply.")
         return 0
-    if not (from_runs or from_book):
+    if not (from_runs or from_book or from_peers or from_host):
         print("\nnothing to change")
         return 0
 
@@ -176,7 +214,7 @@ def main() -> int:
     print(f"\nbacked up to {backup}")
     with StoreLock(settings):
         store.save()
-    print(f"filled {from_runs + from_book} source URL(s)")
+    print(f"filled {from_runs + from_book + from_peers + from_host} source URL(s)")
     return 0
 
 

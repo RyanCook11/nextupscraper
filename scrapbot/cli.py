@@ -9,7 +9,7 @@ import logging
 import sys
 from pathlib import Path
 
-from . import models, sources, storage
+from . import aliases, models, sources, storage
 from .config import Settings
 from .models import Contact, Lead, School
 from .runner import run_source
@@ -138,6 +138,25 @@ def build_parser() -> argparse.ArgumentParser:
         "dropped off the staff pages.",
     )
     export.set_defaults(func=cmd_export)
+
+    # --- resolve-domains ---------------------------------------------------
+    resolve = sub.add_parser(
+        "resolve-domains",
+        help="Match coach hosts the school store does not know to their school.",
+        description="Contacts are joined to their school — and so to their "
+        "division — by hostname. A college whose coaches were scraped from a "
+        "host the athletics directory does not list exports a blank division. "
+        "This reads each unclaimed host and adopts it as an alias of whichever "
+        "school the site itself points at, by redirect, canonical URL or link.",
+        parents=[common],
+    )
+    resolve.add_argument(
+        "--dry-run", action="store_true", help="Report what would change, write nothing."
+    )
+    resolve.add_argument(
+        "--limit", type=int, default=0, metavar="N", help="Only the N largest hosts."
+    )
+    resolve.set_defaults(func=cmd_resolve_domains)
 
     # --- dashboard -------------------------------------------------------
     dash = sub.add_parser(
@@ -667,12 +686,115 @@ def _export_contacts(args: argparse.Namespace, settings: Settings) -> int:
         include_departed=args.include_departed,
         departed_only=args.departed_only,
     )
+    # Division belongs to the institution, so it is joined on here exactly as
+    # the dashboard does it. Without this the CLI export had no division column
+    # at all while the dashboard's had one, and `--division` — advertised on
+    # this very command — was accepted and then silently ignored for contacts.
+    by_host = aliases.division_by_host(storage.SchoolStore(settings).load().sorted_leads())
+    if args.division:
+        wanted = {models.normalize_division(d) for d in args.division}
+        contacts = [c for c in contacts if by_host.get(c.school_domain) in wanted]
+
     out: Path = args.out
     if out.suffix.lower() == ".json":
-        storage.write_json(out, [c.to_dict() for c in contacts])
+        storage.write_json(
+            out,
+            [
+                {**c.to_dict(), "division": by_host.get(c.school_domain)}
+                for c in contacts
+            ],
+        )
     else:
-        storage.write_csv(out, contacts, models.CONTACT_CSV_COLUMNS)
+        storage.write_csv(
+            out,
+            contacts,
+            models.CONTACT_CSV_COLUMNS,
+            extra={"division": lambda c: by_host.get(c.school_domain) or ""},
+        )
     print(f"wrote {len(contacts)} contact(s) to {out}")
+    return 0
+
+
+def cmd_resolve_domains(args: argparse.Namespace) -> int:
+    from .net import Fetcher
+
+    settings = settings_from_args(args)
+    schools = storage.SchoolStore(settings).load().sorted_leads()
+    contacts = storage.ContactStore(settings).load().sorted_leads()
+    if not schools:
+        print(
+            f"No schools stored yet in {settings.data_dir}. Try: scrapbot run schools",
+            file=sys.stderr,
+        )
+        return 1
+
+    contested = aliases.contested_hosts(schools)
+    if contested:
+        print(
+            f"{len(contested)} host(s) are claimed by two schools that disagree on "
+            "the division — they export blank until the evidence settles them"
+        )
+
+    orphans = aliases.orphan_hosts(schools, contacts)
+    if not orphans:
+        print("every coach host is already claimed by a school — nothing to resolve")
+        return 0
+
+    ranked = [host for host, _ in orphans.most_common()]
+    if args.limit and args.limit > 0:
+        ranked = ranked[: args.limit]
+    people = sum(orphans[h] for h in ranked)
+    print(f"{len(ranked)} unclaimed host(s) covering {people} contact(s); reading each site")
+
+    async def go():
+        async with Fetcher(settings) as fetcher:
+            found = await aliases.resolve(fetcher, schools, ranked)
+            # Some sites never name their own college — fnusports.com does not
+            # link to fnu.edu, though fnu.edu links to it. Ask the other end,
+            # but only of schools that have no coaches to their name.
+            left = [h for h in ranked if h not in found.adopted]
+            if left:
+                candidates = aliases.schools_without_contacts(schools, contacts)
+                print(
+                    f"  {len(left)} host(s) unsettled; asking "
+                    f"{len(candidates)} school(s) with no coaches"
+                )
+                back = await aliases.resolve_reverse(fetcher, candidates, left)
+                for host, claim in back.adopted.items():
+                    found.adopted[host] = claim
+                    found.ambiguous.pop(host, None)
+                    if host in found.unresolved:
+                        found.unresolved.remove(host)
+            return found
+
+    result = asyncio.run(go())
+
+    for host, claim in sorted(result.adopted.items(), key=lambda kv: -orphans[kv[0]]):
+        print(f"  adopt  {host:<34} {orphans[host]:>5}  -> {claim.label}")
+    for host, claims in result.ambiguous.items():
+        print(f"  tie    {host:<34} {orphans[host]:>5}  ? {', '.join(c.label for c in claims)}")
+    for host, why in result.unreachable.items():
+        print(f"  unread {host:<34} {orphans[host]:>5}  ({why})")
+    for host in result.unresolved:
+        print(f"  none   {host:<34} {orphans[host]:>5}  site names no school we hold")
+
+    changed = aliases.apply(result, schools)
+    recovered = sum(orphans[h] for h in result.adopted)
+    print(f"\n{len(result.adopted)} host(s) matched, giving {recovered} contact(s) a division")
+    if not changed:
+        return 0
+    if args.dry_run:
+        print("dry run — the school store was not written")
+        return 0
+
+    # Written by replacement, not upsert: taking a host off a school that does
+    # not own it is a removal, and merge() only ever adds. Upserting would fold
+    # the wrong host straight back in and the contest would survive the fix.
+    with storage.StoreLock(settings):
+        store = storage.SchoolStore(settings)
+        store.leads = {school.key: school for school in schools}
+        store.save()
+    print(f"updated {len(changed)} school(s) in {settings.schools_path}")
     return 0
 
 
@@ -761,6 +883,13 @@ def _pct(part: int, whole: int) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # NB: do not "fix" curl_cffi's Windows warning by switching to
+    # WindowsSelectorEventLoopPolicy. curl_cffi wants a selector loop for
+    # add_reader; Playwright needs the Proactor loop because only it implements
+    # subprocess_exec on Windows, and the selector loop raises
+    # NotImplementedError the moment we try to launch a browser. The two cannot
+    # both be satisfied, and losing the browser costs far more than the extra
+    # selector thread curl_cffi spawns to cope. The warning is the cheaper bug.
     parser = build_parser()
     args = parser.parse_args(argv)
 

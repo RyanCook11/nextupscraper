@@ -110,12 +110,26 @@ def user_agents() -> list[str]:
 # Convenience for callers (and tests) that just want the current pool.
 USER_AGENTS = user_agents()
 
+# Every target this crawler has is a US or UK institution. A German or Spanish
+# Accept-Language arriving at a US community college is an anomaly a WAF can
+# score against us for free, and it bought no diversity that matters: the
+# header is only useful for blending in, and blending in here means English.
 ACCEPT_LANGUAGES = [
     "en-US,en;q=0.9",
     "en-GB,en;q=0.9",
-    "de-DE,de;q=0.9,en;q=0.8",
-    "es-ES,es;q=0.9,en;q=0.8",
 ]
+
+# A browser's timezone is readable from JS and inferable from behaviour, so it
+# has to agree with the locale we claim rather than being whatever the VM is
+# set to. Only locales in ACCEPT_LANGUAGES need an entry; the fallback covers a
+# profile built by hand in a test.
+_LOCALE_TIMEZONES = {
+    "en-US": "America/New_York",
+    "en-GB": "Europe/London",
+    "de-DE": "Europe/Berlin",
+    "es-ES": "Europe/Madrid",
+}
+DEFAULT_TIMEZONE = "America/New_York"
 
 
 def _supported_encodings() -> str:
@@ -151,38 +165,111 @@ ACCEPT_ENCODING = _supported_encodings()
 
 @dataclass
 class SessionProfile:
+    """One consistent browser identity, used across every transport.
+
+    The whole value of this object is that the HTTP path, the browser path and
+    the TLS handshake all claim *the same* thing. A profile is meant to be held
+    for the life of a host's crawl, not rebuilt per request: rotating the
+    User-Agent between two requests that share a keep-alive connection is a
+    sharper bot signal than never rotating at all.
+    """
+
     id: str = field(default_factory=lambda: str(uuid.uuid4()))
     user_agent: str = field(default_factory=lambda: random.choice(user_agents()))
     accept_language: str = field(default_factory=lambda: random.choice(ACCEPT_LANGUAGES))
-    # No proxy field needed if you never use proxies
+    proxy: str | None = None
+    """Fully-qualified proxy URL, or ``None`` for a direct connection.
 
-    def to_httpx_headers(self) -> dict[str, str]:
-        return {
-            "User-Agent": self.user_agent,
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-            "Accept-Language": self.accept_language,
-            "Accept-Encoding": ACCEPT_ENCODING,
-            "Connection": "keep-alive",
+    Threaded through both transports so a proxied run needs no other change.
+    Datacenter egress is scored against us before a single header is read, so
+    this is the lever that matters once the fingerprint work is exhausted.
+    """
+
+    # -- derived identity --------------------------------------------------
+    @property
+    def locale(self) -> str:
+        return self.accept_language.split(",", 1)[0]
+
+    @property
+    def timezone_id(self) -> str:
+        return _LOCALE_TIMEZONES.get(self.locale, DEFAULT_TIMEZONE)
+
+    @property
+    def platform(self) -> str:
+        """Client-hint platform token, read back off the UA it must agree with."""
+        return "macOS" if "Mac OS X" in self.user_agent else "Windows"
+
+    @property
+    def major(self) -> str:
+        found = re.search(r"Chrome/(\d+)", self.user_agent)
+        return found.group(1) if found else str(FALLBACK_CHROME_MAJOR)
+
+    @property
+    def impersonate(self) -> str:
+        """curl_cffi target whose TLS/h2 fingerprint to borrow.
+
+        curl_cffi ships a fixed set of impersonation targets, so the newest one
+        it knows is used rather than the exact major we claim — the handshake
+        being *a* real Chrome's matters far more than it being this one's.
+        """
+        return "chrome"
+
+    # -- transports --------------------------------------------------------
+    def to_httpx_headers(self, referer: str | None = None) -> dict[str, str]:
+        """Chrome's document-request headers, in Chrome's order.
+
+        Order is part of the fingerprint: httpx preserves insertion order, and
+        a WAF that hashes the header sequence sees a browser rather than a
+        library. ``referer`` marks a request as an in-site navigation, which is
+        what a crawl six pages deep actually is — every request arriving as a
+        cold address-bar hit is its own pattern.
+        """
+        same_site = referer is not None
+        headers = {
+            # Client Hints. Chrome 100+ sends these on every request; a Chrome
+            # UA without them contradicts itself.
+            "sec-ch-ua": (
+                f'"Chromium";v="{self.major}", '
+                f'"Google Chrome";v="{self.major}", '
+                f'"Not?A_Brand";v="24"'
+            ),
+            "sec-ch-ua-mobile": "?0",
+            "sec-ch-ua-platform": f'"{self.platform}"',
             "Upgrade-Insecure-Requests": "1",
-            "Sec-Fetch-Dest": "document",
+            "User-Agent": self.user_agent,
+            "Accept": (
+                "text/html,application/xhtml+xml,application/xml;q=0.9,"
+                "image/avif,image/webp,image/apng,*/*;q=0.8"
+            ),
+            "Sec-Fetch-Site": "same-origin" if same_site else "none",
             "Sec-Fetch-Mode": "navigate",
-            "Sec-Fetch-Site": "none",
             "Sec-Fetch-User": "?1",
-            "Cache-Control": "max-age=0",
+            "Sec-Fetch-Dest": "document",
+            "Accept-Encoding": ACCEPT_ENCODING,
+            "Accept-Language": self.accept_language,
         }
+        if referer:
+            headers["Referer"] = referer
+        return headers
 
     def to_playwright_context_options(self) -> dict[str, Any]:
-        locale = self.accept_language.split(",", 1)[0]
-
         opts: dict[str, Any] = {
             "user_agent": self.user_agent,
-            "locale": locale,
+            "locale": self.locale,
+            # Claiming a locale while the VM's clock says UTC is a two-line
+            # contradiction any fingerprinting script reads for free.
+            "timezone_id": self.timezone_id,
             "viewport": {"width": 1366, "height": 768},
-            # No proxy key here
+            # A viewport exactly equal to the screen is a headless tell: a real
+            # window has browser chrome and usually sits on a larger display.
+            "screen": {"width": 1920, "height": 1080},
+            "device_scale_factor": 1,
         }
+        if self.proxy:
+            opts["proxy"] = {"server": self.proxy}
         return opts
 
 
-def create_session_profile() -> SessionProfile:
+def create_session_profile(proxy: str | None = None) -> SessionProfile:
     """Create a fresh random fingerprint profile."""
-    return SessionProfile()
+    return SessionProfile(proxy=proxy)

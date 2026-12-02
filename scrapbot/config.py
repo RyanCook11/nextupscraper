@@ -88,6 +88,34 @@ class Settings:
     timeout: float = field(default_factory=lambda: _env_float("TIMEOUT", 20.0))
     max_retries: int = field(default_factory=lambda: _env_int("MAX_RETRIES", 2))
 
+    # --- transport / identity --------------------------------------------
+    impersonate: bool = field(default_factory=lambda: _env_bool("IMPERSONATE", True))
+    """Borrow a real Chrome TLS/JA3 handshake via curl_cffi when it is installed.
+
+    Python's OpenSSL produces a cipher and extension order no browser emits,
+    and Cloudflare/Akamai/DataDome hash that during the handshake — before any
+    header is read. Set ``SCRAPBOT_IMPERSONATE=0`` to force the plain httpx
+    transport when debugging whether the impersonating one is at fault.
+    """
+    insecure_ssl_fallback: bool = field(
+        default_factory=lambda: _env_bool("INSECURE_SSL_FALLBACK", True)
+    )
+    """Retry once without certificate verification when the chain won't build.
+
+    Incomplete chains — a valid leaf served without its intermediate — are
+    common on ``.edu`` hosts and cost us pages a browser would have shown.
+    These are public, unauthenticated pages and we send nothing of value, so
+    the fallback trades a spoofable page of coach names for real coverage.
+    Every use is logged at warning with the host named; set to 0 to refuse.
+    """
+    proxy: str | None = field(default_factory=lambda: _env_str("PROXY", "") or None)
+    """Proxy URL applied to both the HTTP and browser paths, or ``None``.
+
+    Datacenter egress carries an ASN reputation penalty that no amount of
+    fingerprint work overcomes, so a VM run against WAF-fronted hosts wants a
+    residential endpoint here.
+    """
+
     # --- crawl shape ------------------------------------------------------
     max_pages_per_site: int = field(default_factory=lambda: _env_int("MAX_PAGES_PER_SITE", 6))
     max_bytes_per_page: int = field(default_factory=lambda: _env_int("MAX_BYTES_PER_PAGE", 3_000_000))
