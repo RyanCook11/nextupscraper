@@ -15,6 +15,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Streamin
 from pydantic import BaseModel
 
 from .. import models, storage
+from .. import aliases
 from ..cli import filter_contacts, filter_leads
 from ..config import Settings
 from ..models import (
@@ -24,7 +25,6 @@ from ..models import (
     SCHOOL_COLUMNS,
     SiteOutcome,
 )
-from ..sources.website import normalize_domain
 from .jobs import JobManager
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -132,20 +132,19 @@ def create_app(settings: Settings) -> FastAPI:
     def _division_by_host() -> dict[str, str]:
         """``goduke.com -> "DI"``, from the school store.
 
-        A contact has no division of its own — it belongs to the institution,
-        and ``School.athletics_domain`` *is* ``Contact.school_domain``. Joining
-        here rather than copying the value onto every contact keeps one source
-        of truth: re-run ``scrapbot run schools`` and the coaches tab follows,
-        with no backfill and no rows left holding last season's tier.
+        A contact has no division of its own — it belongs to the institution.
+        Joining here rather than copying the value onto every contact keeps one
+        source of truth: re-run ``scrapbot run schools`` and the coaches tab
+        follows, with no backfill and no rows left holding last season's tier.
+
+        The join goes through ``School.hosts``, not ``athletics_domain`` alone.
+        A college's coaches are routinely scraped from a host the athletics
+        directory does not list — an old site that still redirects, or the
+        athletics host where the directory recorded the campus one — and
+        matching only the listed host left 840 people with a blank division
+        while their school sat in the store with a division on it.
         """
-        out: dict[str, str] = {}
-        for school in load_schools():
-            if not school.division:
-                continue
-            for host in (school.athletics_domain, normalize_domain(school.website or "")):
-                if host:
-                    out.setdefault(host, school.division)
-        return out
+        return aliases.division_by_host(load_schools())
 
     def _divisions(division: str | None) -> set[str] | None:
         if not division:
@@ -247,9 +246,7 @@ def create_app(settings: Settings) -> FastAPI:
             "total": total,
             "offset": offset,
             "limit": limit,
-            # Division is joined from the school store, not stored on a contact,
-            # so it is appended here rather than added to the CSV schema.
-            "columns": CONTACT_CSV_COLUMNS + ["division"],
+            "columns": CONTACT_CSV_COLUMNS,
             "contacts": [
                 {**c.to_dict(), "division": by_host.get(c.school_domain)} for c in window
             ],
@@ -514,9 +511,7 @@ def create_app(settings: Settings) -> FastAPI:
             wanted = _divisions(division)
             if wanted:
                 records = [c for c in records if by_host.get(c.school_domain) in wanted]
-            # ...and the column has to come with it. A CSV that omits what the
-            # table shows is the export not matching the screen it came from.
-            columns = CONTACT_CSV_COLUMNS + ["division"]
+            columns = CONTACT_CSV_COLUMNS
             extra = {"division": lambda c: by_host.get(c.school_domain) or ""}
         elif dataset == "schools":
             records = load_schools()

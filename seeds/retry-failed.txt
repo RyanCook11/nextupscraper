@@ -97,7 +97,6 @@ camdenccathletics.org  # blocked
 carlalbert.edu  # blocked
 carolinau.edu  # blocked
 carroll.edu  # network
-carrollcc.edu  # blocked
 caspercollege.edu  # blocked
 cbc.prestosports.com  # blocked
 cbcmustangs.com  # blocked
@@ -227,7 +226,6 @@ foothill.prestosports.com  # blocked
 forsythtech.edu  # blocked
 fscjmantarays.com  # blocked
 fsgreyhounds.com  # blocked
-fsw.edu  # blocked
 garrettlakers.com  # blocked
 gauchoathletics.com  # blocked
 gavilanrams.com  # blocked
@@ -346,7 +344,6 @@ mdcathletics.com  # blocked
 mdcctrojans.com  # blocked
 mendoeagles.com  # blocked
 mesabirangeathletics.com  # blocked
-mesalands.edu  # blocked
 mesatbirdsports.com  # blocked
 mgcccbulldogs.com  # blocked
 mhcc.edu  # blocked

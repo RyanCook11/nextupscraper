@@ -576,9 +576,8 @@ class CoachesSource(Source):
             for school in schools:
                 if not school.school:
                     continue
-                for host in (school.athletics_domain, normalize_domain(school.website or "")):
-                    if host:
-                        self._name_map.setdefault(host, school.school)
+                for host in school.hosts:
+                    self._name_map.setdefault(host, school.school)
         return self._name_map
 
     def _university_host_map(self) -> dict[str, str]:
@@ -799,7 +798,11 @@ class CoachesSource(Source):
         if home.ok:
             tree = extract.parse(home.html)
             for _score, url in _directory_links(tree, home.url, domain):
-                page = await fetcher.get(url)
+                # These links were found *on* the home page, so this is a real
+                # in-site click and gets the Referer to prove it. The guessed
+                # DIRECTORY_PATHS above deliberately don't: nobody arrives at
+                # /staff-directory by being linked there from nowhere.
+                page = await fetcher.get(url, referer=home.url)
                 seen.append(page)
                 if page.ok and (hit := await consider(page)) is not None:
                     return hit
@@ -1340,10 +1343,17 @@ def _failure_outcome(domain: str, attempts: list[Page]) -> SiteOutcome:
     blocked = [p for p in attempts if p.blocked]
     if blocked:
         codes = sorted({p.status for p in blocked})
+        detail = f"server refused automated requests (HTTP {', '.join(map(str, codes))})"
+        # When the fetcher identified the specific challenge, say so instead:
+        # "blocked (403)" and "blocked by a WAF that only a different egress IP
+        # gets past" call for completely different responses from the operator.
+        named = next((p.error for p in blocked if p.error), "")
+        if named:
+            detail = f"{detail} - {named}"
         return SiteOutcome(
             domain=domain,
             status=SiteOutcome.BLOCKED,
-            detail=f"server refused automated requests (HTTP {', '.join(map(str, codes))})",
+            detail=detail,
             url=blocked[0].url,
         )
 

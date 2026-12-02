@@ -74,17 +74,41 @@ def test_only_error_states_are_retryable():
 
 def test_dns_failures_are_not_retried():
     """A name that doesn't resolve won't resolve a second later, and a seed
-    list of hundreds of schools usually holds a few dead domains."""
+    list of hundreds of schools usually holds a few dead domains.
+
+    Classification moved to the transport layer when the static path gained a
+    second backend: curl_cffi and httpx share no exception hierarchy, so the
+    retry policy keys off a kind rather than an exception type.
+    """
     import httpx
 
-    from scrapbot.net import _is_permanent
+    from scrapbot.transport import classify
 
-    assert _is_permanent(httpx.ConnectError("[Errno 11001] getaddrinfo failed"))
-    assert _is_permanent(httpx.ConnectError("Name or service not known"))
+    assert classify(httpx.ConnectError("[Errno 11001] getaddrinfo failed")) == "dns"
+    assert classify(httpx.ConnectError("Name or service not known")) == "dns"
+    # curl_cffi phrases the same failure differently and must classify alike.
+    assert classify(Exception("Could not resolve host: example.invalid")) == "dns"
+
     # Transient things must still be retried.
-    assert not _is_permanent(httpx.ConnectError("Connection refused"))
-    assert not _is_permanent(httpx.ReadTimeout("timed out"))
-    assert not _is_permanent(httpx.ConnectTimeout("timed out"))
+    assert classify(httpx.ConnectError("Connection refused")) == "error"
+    assert classify(httpx.ReadTimeout("timed out")) == "timeout"
+    assert classify(httpx.ConnectTimeout("timed out")) == "timeout"
+
+
+def test_a_broken_certificate_chain_is_its_own_failure_kind():
+    """Incomplete chains are endemic on .edu and are recoverable, unlike a DNS
+    miss — so they must not be lumped in with generic errors."""
+    import httpx
+
+    from scrapbot.transport import classify
+
+    assert classify(
+        httpx.ConnectError(
+            "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: "
+            "unable to get local issuer certificate (_ssl.c:1081)"
+        )
+    ) == "tls"
+    assert classify(Exception("SSL certificate problem: unable to get local issuer certificate")) == "tls"
 
 
 # --- end to end ----------------------------------------------------------

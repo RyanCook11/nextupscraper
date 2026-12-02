@@ -8,14 +8,14 @@ import logging
 import random
 import time
 from dataclasses import dataclass
+from typing import Any
 from urllib.parse import urlparse, urlunparse
 from urllib.robotparser import RobotFileParser
-
-import httpx
 
 from .cache import ResponseCache
 from .config import Settings
 from .profiles import SessionProfile, create_session_profile, find_chrome
+from .transport import TransportError, create_transport
 
 
 log = logging.getLogger("scrapbot.net")
@@ -24,6 +24,18 @@ log = logging.getLogger("scrapbot.net")
 # Below this much visible text we assume the page is client-rendered and,
 # in ``render=auto`` mode, retry it through a real browser.
 JS_TEXT_THRESHOLD = 600
+
+# How many failed browser retries before a host stops earning them. One strike
+# was too eager: a goto timeout on the first URL of a 200-page athletics site
+# disabled rendering for the whole site. Three still bounds the waste at three
+# launches per host rather than one per page.
+MAX_CHALLENGE_FAILURES = 3
+
+# Live browser contexts kept at once. One per host is what lets a solved
+# challenge's cookies serve the rest of that site, but unbounded it would mean
+# a context per host for the whole run. Only a handful are ever in play at
+# once, since rendering is the exception rather than the rule.
+MAX_BROWSER_CONTEXTS = 8
 
 
 # Sentinel statuses for failures that aren't an HTTP response.
@@ -70,7 +82,7 @@ class RobotsCache:
 
     def __init__(
         self,
-        client: httpx.AsyncClient,
+        client: Any,
         user_agent: str,
         disk: ResponseCache | None = None,
     ) -> None:
@@ -124,7 +136,7 @@ class RobotsCache:
 
         try:
             resp = await self._client.get(robots_url)
-        except httpx.HTTPError as exc:
+        except TransportError as exc:
             log.debug("robots.txt unreachable for %s: %s", host, exc)
             return None
         if resp.status_code >= 400:
@@ -148,7 +160,7 @@ class Fetcher:
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
-        self._robots_client: httpx.AsyncClient | None = None
+        self._robots_client: Any = None
         self._robots: RobotsCache | None = None
         self._host_locks: dict[str, asyncio.Lock] = {}
         self._host_last_hit: dict[str, float] = {}
@@ -163,9 +175,24 @@ class Fetcher:
         self._browser = None
         self._browser_lock = asyncio.Lock()
         self._stealth_unavailable = False
-        # Hosts whose bot challenge the browser failed to clear, so we stop
-        # paying for a render on every subsequent page of that site.
-        self._unsolvable_hosts: set[str] = set()
+        # One identity per host, held for the run. Rebuilding it per request
+        # sent three different User-Agents down one keep-alive connection,
+        # which is a sharper bot signal than never rotating at all.
+        self._host_profiles: dict[str, SessionProfile] = {}
+        # One browser context per host rather than per page, so a cleared
+        # challenge and its cookies survive to the next page of the same site.
+        self._host_contexts: dict[str, Any] = {}
+        # How many times a browser retry failed to clear a host's challenge.
+        # A count rather than a flag: a single goto timeout is not evidence
+        # that the WAF is unbeatable, and treating it as such used to cost the
+        # whole remaining site.
+        self._challenge_failures: dict[str, int] = {}
+        # Hosts whose TLS chain does not verify, so the insecure retry is only
+        # attempted (and logged) once each.
+        self._insecure_hosts: set[str] = set()
+        # Hosts behind a challenge a browser provably cannot clear, mapped to
+        # the explanation the run report should carry.
+        self._js_challenge_hosts: dict[str, str] = {}
         self.stats = {
             "requests": 0,
             "rendered": 0,
@@ -173,6 +200,7 @@ class Fetcher:
             "errors": 0,
             "cache_hits": 0,
             "throttled": 0,
+            "waf_blocked": 0,
         }
 
         # Human-mimicry: small random jitter added to delays
@@ -181,26 +209,90 @@ class Fetcher:
 
     async def __aenter__(self) -> "Fetcher":
         # Create a default profile for the robots.txt client
-        self._default_profile = create_session_profile()
+        self._default_profile = create_session_profile(proxy=self.settings.proxy)
         headers = self._default_profile.to_httpx_headers()
 
-        self._robots_client = httpx.AsyncClient(
-            follow_redirects=True,
+        self._robots_client = create_transport(
             timeout=self.settings.timeout,
+            impersonate=self.settings.impersonate,
             headers=headers,
+            proxy=self.settings.proxy,
+            target=self._default_profile.impersonate,
         )
+        log.debug("static transport: %s", self._robots_client.name)
         self._robots = RobotsCache(
             self._robots_client, self._default_profile.user_agent, disk=self.cache
         )
         return self
 
     async def __aexit__(self, *exc_info: object) -> None:
+        for context in self._host_contexts.values():
+            try:
+                await context.close()
+            except Exception as exc:  # pragma: no cover - teardown is best-effort
+                log.debug("could not close browser context: %s", exc)
+        self._host_contexts.clear()
         if self._browser is not None:
             await self._browser.close()
         if self._playwright is not None:
             await self._playwright.stop()
         if self._robots_client is not None:
             await self._robots_client.aclose()
+
+    # -- identity ---------------------------------------------------------
+    def _profile_for(self, host: str) -> SessionProfile:
+        """The identity this host sees, stable for the whole run.
+
+        Rotation still happens — across hosts, which is where it is plausible.
+        Within one host it is only a way to contradict ourselves.
+        """
+        profile = self._host_profiles.get(host)
+        if profile is None:
+            profile = create_session_profile(proxy=self.settings.proxy)
+            self._host_profiles[host] = profile
+        return profile
+
+    def _note_unsolvable(self, host: str, page: Page) -> bool:
+        """Flag a host behind a challenge no render will clear.
+
+        Annotates the page so the run report says *why* it was refused — the
+        remedy for this one is a different egress address, which is a decision
+        for the operator and not something the crawler can retry its way out
+        of. Logged once per host so a 650-site run says it 650 times at most.
+        """
+        if host in self._js_challenge_hosts:
+            page.error = page.error or self._js_challenge_hosts[host]
+            return True
+        if not is_unsolvable_challenge(page.html):
+            return False
+
+        # Plain ASCII: this string reaches a Windows console, which is cp1252
+        # by default and turns an em dash into a replacement character.
+        detail = (
+            "AWS WAF bot challenge (CloudFront); a browser cannot clear it - "
+            "this one is scored on the client IP, so it needs SCRAPBOT_PROXY"
+        )
+        self._js_challenge_hosts[host] = detail
+        self.stats["waf_blocked"] += 1
+        page.error = page.error or detail
+        log.info("%s: %s", host, detail)
+        return True
+
+    async def _reset_identity(self, host: str) -> None:
+        """Discard a host's identity so the next request builds a fresh one.
+
+        The browser context goes with it. Keeping a context built from the old
+        profile would leave the two paths claiming different User-Agents for
+        the same host, which is the exact inconsistency the per-host profile
+        exists to prevent.
+        """
+        self._host_profiles.pop(host, None)
+        context = self._host_contexts.pop(host, None)
+        if context is not None:
+            try:
+                await context.close()
+            except Exception as exc:  # pragma: no cover - best-effort cleanup
+                log.debug("could not close browser context for %s: %s", host, exc)
 
     # -- rate limiting ----------------------------------------------------
     async def _throttle(self, host: str, delay: float) -> None:
@@ -281,7 +373,15 @@ class Fetcher:
         await asyncio.sleep(random.uniform(min_sec, max_sec))
 
     # -- public API -------------------------------------------------------
-    async def get(self, url: str) -> Page:
+    async def get(self, url: str, referer: str | None = None) -> Page:
+        """Fetch ``url``, optionally as a navigation from ``referer``.
+
+        Passing the page we found the link on lets the request carry a
+        ``Referer`` and ``Sec-Fetch-Site: same-origin``, which is what an
+        in-site click actually looks like. Six pages deep into a staff
+        directory with every request presenting as a cold address-bar hit is a
+        pattern in its own right.
+        """
         assert self._robots_client is not None and self._robots is not None, "use as async context manager"
         host = urlparse(url).netloc
 
@@ -306,13 +406,18 @@ class Fetcher:
                 from_cache=True,
             )
 
-        # Fresh profile per request (UA + headers), sent over the shared,
-        # pooled client. Building a client per request cost ~0.28s each and
-        # threw away connection and TLS reuse; it also made us *less*
-        # browser-like, since a real Chrome keeps connections alive rather
-        # than opening a new one for every page.
-        profile = create_session_profile()
-        headers = profile.to_httpx_headers()
+        # One identity per host, sent over the shared, pooled client. Building
+        # a client per request cost ~0.28s each and threw away connection and
+        # TLS reuse; it also made us *less* browser-like, since a real Chrome
+        # keeps connections alive rather than opening a new one per page. The
+        # profile is now stable per host for the same reason: the connection
+        # is reused, so a rotating User-Agent would travel down a connection
+        # that already introduced itself under a different name.
+        profile = self._profile_for(host)
+        # A referer only makes sense from the same site; carrying one across
+        # origins would be its own inconsistency.
+        same_origin = bool(referer) and urlparse(referer).netloc == host
+        headers = profile.to_httpx_headers(referer=referer if same_origin else None)
         client = self._robots_client
 
         delay = self.settings.delay
@@ -336,25 +441,46 @@ class Fetcher:
             # A JS challenge (AWS WAF, Cloudflare) answers 403/405 rather than
             # 200, so the `page.ok` test above never fires for exactly the case
             # a browser is most likely to solve. Retry those too — but at most
-            # once per host: when the challenge beats the browser as well,
-            # every further page on that host would pay a browser launch to
-            # fail in the same way.
-            challenged = page.blocked and host not in self._unsolvable_hosts
+            # a bounded number of times per host: when the challenge beats the
+            # browser as well, every further page on that host would pay a
+            # browser launch to fail in the same way.
+            if page.blocked and self._note_unsolvable(host, page):
+                # A challenge we have measured the browser losing to. Returning
+                # now skips the render entirely rather than spending the
+                # per-host strike budget rediscovering it on every site.
+                return page
+
+            strikes = self._challenge_failures.get(host, 0)
+            challenged = page.blocked and strikes < MAX_CHALLENGE_FAILURES
 
             if looks_client_rendered or challenged:
                 reason = "looks client-rendered" if looks_client_rendered else "was challenged"
                 log.debug("%s %s, retrying with a browser", url, reason)
                 await self._throttle(host, delay)
-                rendered = await self._render(url, profile=profile)
+                rendered = await self._render(url, profile=profile, referer=referer)
                 if rendered.ok:
+                    # The browser got through, so whatever it learned — a
+                    # cf_clearance cookie above all — is worth keeping and the
+                    # host has earned back the benefit of the doubt.
+                    self._challenge_failures.pop(host, None)
                     return rendered
                 if challenged:
-                    log.info(
-                        "%s: browser could not clear the challenge either; "
-                        "skipping browser retries for this host",
-                        host,
-                    )
-                    self._unsolvable_hosts.add(host)
+                    strikes += 1
+                    self._challenge_failures[host] = strikes
+                    if strikes >= MAX_CHALLENGE_FAILURES:
+                        log.info(
+                            "%s: browser could not clear the challenge in %d attempts; "
+                            "no further browser retries for this host",
+                            host,
+                            strikes,
+                        )
+                    else:
+                        log.debug(
+                            "%s: browser retry %d/%d did not clear the challenge",
+                            host,
+                            strikes,
+                            MAX_CHALLENGE_FAILURES,
+                        )
         return page
 
     async def get_rendered(self, url: str) -> Page:
@@ -369,6 +495,13 @@ class Fetcher:
         assert self._robots is not None, "use as async context manager"
         if self.settings.render == "never":
             return Page(url=url, status=NETWORK_FAILED, html="", error="render disabled")
+
+        known = self._js_challenge_hosts.get(urlparse(url).netloc)
+        if known is not None:
+            # Reached here because the static HTML parsed to nobody — but on
+            # this host that is the challenge page, not a script-built one, and
+            # the browser has already been shown to lose to it.
+            return Page(url=url, status=NETWORK_FAILED, html="", error=known)
         if self.settings.respect_robots and not await self._robots.allowed(url):
             self.stats["blocked"] += 1
             return Page(url=url, status=ROBOTS_BLOCKED, html="", error="robots.txt disallow")
@@ -399,15 +532,16 @@ class Fetcher:
         delay = max(self.settings.delay, await self._robots.crawl_delay(url) or 0)
         await self._throttle(host, delay)
 
-        # Fresh profile for this request
-        profile = create_session_profile()
+        # The host's established identity, not a new one: an image is fetched
+        # by the same "browser" that just read the page it appears on.
+        profile = self._profile_for(host)
         try:
             self.stats["requests"] += 1
             resp = await self._robots_client.get(
                 url,
                 headers=profile.to_httpx_headers(),
             )
-        except httpx.HTTPError as exc:
+        except TransportError as exc:
             log.debug("photo %s failed: %s", url, exc)
             self.stats["errors"] += 1
             return None
@@ -426,7 +560,7 @@ class Fetcher:
             url,
             status=resp.status_code,
             body=data[:max_bytes],
-            final_url=str(resp.url),
+            final_url=resp.url,
             content_type=ctype,
         )
         return data[:max_bytes]
@@ -436,7 +570,7 @@ class Fetcher:
         url: str,
         host: str,
         delay: float,
-        client: httpx.AsyncClient,
+        client: Any,
         headers: dict[str, str] | None = None,
     ) -> Page:
         last_error: Exception | None = None
@@ -445,18 +579,31 @@ class Fetcher:
             try:
                 self.stats["requests"] += 1
                 resp = await client.get(url, headers=headers)
-            except httpx.HTTPError as exc:
+            except TransportError as exc:
                 last_error = exc
-                if _is_permanent(exc):
+                if exc.kind == "dns":
                     # A name that doesn't resolve won't resolve on retry, and a
                     # seed list of a few hundred schools usually holds a few
                     # dead domains. Backing off on those wastes minutes.
                     log.debug("%s failed permanently: %s", url, exc)
                     break
+                if exc.kind == "tls":
+                    # Incomplete certificate chains are endemic on .edu hosts:
+                    # the leaf is valid but the server omits the intermediate,
+                    # so verification fails on a site any browser would show
+                    # (browsers cache intermediates and chase AIA; we don't).
+                    recovered = await self._retry_without_verification(
+                        url, host, headers=headers
+                    )
+                    if recovered is not None:
+                        return recovered
+                    break
                 await asyncio.sleep(min(2**attempt, 8))
                 continue
 
-            retry_after_hdr = resp.headers.get("retry-after")
+            retry_after_hdr = resp.headers.get("retry-after") or resp.headers.get(
+                "Retry-After"
+            )
             retry_after = (
                 float(retry_after_hdr) if (retry_after_hdr or "").isdigit() else None
             )
@@ -479,10 +626,29 @@ class Fetcher:
                 await asyncio.sleep(sleep_for)
                 continue
 
+            # A 403 is the WAF signature and our single most common failure, so
+            # it earns one more try under a fresh identity before we give up on
+            # the static path. The browser retry above it is host-budgeted, so
+            # without this a transient refusal is simply terminal.
+            if resp.status_code == 403 and attempt < self.settings.max_retries:
+                await self._reset_identity(host)
+                headers = self._profile_for(host).to_httpx_headers()
+                log.debug("%s returned 403, retrying under a new identity", url)
+                await asyncio.sleep(min(2**attempt, 8))
+                continue
+
             ctype = resp.headers.get("content-type", "")
-            if "html" not in ctype and "xml" not in ctype:
-                return Page(url=str(resp.url), status=resp.status_code, html="")
             html = resp.text[: self.settings.max_bytes_per_page]
+            if not _is_markup(ctype, html):
+                # Recorded with a reason rather than as an empty 200: an empty
+                # body with no error reads as a silent failure in the run
+                # report, which is how mislabelled HTML went unnoticed.
+                return Page(
+                    url=resp.url,
+                    status=resp.status_code,
+                    html="",
+                    error=f"not markup (content-type: {ctype or 'none'})",
+                )
             self.cache.put(
                 url,
                 status=resp.status_code,
@@ -494,12 +660,75 @@ class Fetcher:
 
         self.stats["errors"] += 1
         log.info("giving up on %s: %s", url, last_error)
+        # TransportError already carries the originating exception's type name,
+        # so prefixing our own wrapper's name would read "TransportError:
+        # ConnectError: ..." in every run report.
         return Page(
             url=url,
             status=NETWORK_FAILED,
             html="",
-            error=f"{type(last_error).__name__}: {last_error}" if last_error else "no response",
+            error=str(last_error) if last_error else "no response",
         )
+
+    async def _retry_without_verification(
+        self, url: str, host: str, headers: dict[str, str] | None
+    ) -> Page | None:
+        """One unverified retry for a host with a broken certificate chain.
+
+        Endemic on ``.edu``: the leaf certificate is valid and the site opens
+        fine in a browser, but the server omits the intermediate and we have no
+        cached copy to bridge it with. Refusing the page loses real data to a
+        server misconfiguration.
+
+        The trade is deliberate and narrow: these are public, unauthenticated
+        directory pages and we send no credentials or cookies of value, so the
+        exposure is a spoofed page of coach names rather than a leaked secret.
+        Set ``SCRAPBOT_INSECURE_SSL_FALLBACK=0`` to refuse instead, and note
+        that every use is logged at warning with the host named.
+        """
+        if not self.settings.insecure_ssl_fallback:
+            return None
+        if host in self._insecure_hosts:
+            return None
+        self._insecure_hosts.add(host)
+
+        log.warning(
+            "%s: certificate chain does not verify (server is likely missing an "
+            "intermediate); retrying once without verification",
+            host,
+        )
+        transport = create_transport(
+            timeout=self.settings.timeout,
+            impersonate=self.settings.impersonate,
+            proxy=self.settings.proxy,
+            verify=False,
+        )
+        try:
+            self.stats["requests"] += 1
+            resp = await transport.get(url, headers=headers)
+        except TransportError as exc:
+            log.debug("%s: unverified retry also failed: %s", url, exc)
+            return None
+        finally:
+            await transport.aclose()
+
+        ctype = resp.headers.get("content-type", "")
+        html = resp.text[: self.settings.max_bytes_per_page]
+        if not _is_markup(ctype, html):
+            return Page(
+                url=resp.url,
+                status=resp.status_code,
+                html="",
+                error=f"not markup (content-type: {ctype or 'none'})",
+            )
+        self.cache.put(
+            url,
+            status=resp.status_code,
+            body=html,
+            final_url=resp.url,
+            content_type=ctype,
+        )
+        return Page(url=resp.url, status=resp.status_code, html=html)
 
     async def _ensure_browser(self):
         async with self._browser_lock:
@@ -562,37 +791,116 @@ class Fetcher:
 
         await Stealth().apply_stealth_async(context)
 
-    async def _render(self, url: str, profile: SessionProfile | None = None) -> Page:
-        if profile is None:
-            profile = create_session_profile()
+    async def _context_for(self, browser, host: str, profile: SessionProfile):
+        """One browser context per host, reused for the rest of the run.
 
-        try:
-            browser = await self._ensure_browser()
-        except Exception as exc:  # playwright missing / browser not installed
-            log.warning(
-                "browser rendering unavailable (%s). Run: playwright install chromium", exc
-            )
-            self.settings.render = "never"
-            return Page(
-                url=url, status=NETWORK_FAILED, html="", error=f"browser unavailable: {exc}"
-            )
+        A context per page threw away the cookie jar each time, which meant a
+        cleared Cloudflare challenge — the expensive thing a render buys — was
+        discarded the moment it was earned, and the next page of the same site
+        was challenged from scratch. Reusing it also keeps one stable
+        fingerprint per host and skips context setup on every render.
+        """
+        context = self._host_contexts.pop(host, None)
+        if context is not None:
+            self._host_contexts[host] = context  # most recently used
+            return context
 
-        context_opts = profile.to_playwright_context_options()
+        # Bounded, least-recently-used. Keeping one context per host for the
+        # life of a run is what makes the cookie hand-back work, but a 652-site
+        # sweep would then hold 652 live Chromium contexts at once. The cap
+        # keeps the working set - a crawl only ever renders a handful of hosts
+        # at a time - while bounding what the browser has to carry.
+        while len(self._host_contexts) >= MAX_BROWSER_CONTEXTS:
+            oldest, victim = next(iter(self._host_contexts.items()))
+            self._host_contexts.pop(oldest, None)
+            try:
+                await victim.close()
+            except Exception as exc:  # pragma: no cover - best-effort cleanup
+                log.debug("could not close context for %s: %s", oldest, exc)
 
-        context = await browser.new_context(**context_opts)
-
+        context = await browser.new_context(**profile.to_playwright_context_options())
         # Optional stealth patches (pip install playwright-stealth). Applied to
         # the *context*, so the init scripts land on every page it opens rather
         # than only the first one. Without this, headless Chrome has no
         # ``window.chrome`` and no ``navigator.plugins`` — both are the first
         # things a detector looks at after ``navigator.webdriver``.
         await self._apply_stealth(context)
+        self._host_contexts[host] = context
+        return context
 
+    async def _adopt_cookies(self, context, host: str) -> None:
+        """Copy the browser's cookies onto the static transport.
+
+        This is the point of rendering a challenge at all. The host answers a
+        solved challenge with a clearance cookie; without handing it back, we
+        pay a full browser launch to prove we are human and then make the next
+        request as a stranger.
+        """
+        try:
+            cookies = await context.cookies()
+        except Exception as exc:  # pragma: no cover - context torn down mid-run
+            log.debug("could not read cookies for %s: %s", host, exc)
+            return
+        for cookie in cookies:
+            name, value = cookie.get("name"), cookie.get("value")
+            if not name or value is None:
+                continue
+            self._robots_client.set_cookie(
+                name,
+                value,
+                domain=cookie.get("domain") or host,
+                path=cookie.get("path") or "/",
+            )
+
+    async def _render(
+        self,
+        url: str,
+        profile: SessionProfile | None = None,
+        referer: str | None = None,
+    ) -> Page:
+        host = urlparse(url).netloc
+        if profile is None:
+            profile = self._profile_for(host)
+
+        try:
+            browser = await self._ensure_browser()
+        except Exception as exc:
+            # Distinguish "there is no browser on this machine" from "this one
+            # launch failed". The old code disabled rendering process-wide for
+            # either, so a single launch timeout under memory pressure — routine
+            # on a small VM — silently cost every remaining site its JS pages.
+            if _is_missing_browser(exc):
+                log.warning(
+                    "browser rendering unavailable (%s); disabling it for this run. "
+                    "Run: playwright install chromium chromium-headless-shell",
+                    exc,
+                )
+                self.settings.render = "never"
+            else:
+                log.warning("browser launch failed for %s (%s); will retry later", host, exc)
+            return Page(
+                url=url, status=NETWORK_FAILED, html="", error=f"browser unavailable: {exc}"
+            )
+
+        try:
+            context = await self._context_for(browser, host, profile)
+        except Exception as exc:
+            self.stats["errors"] += 1
+            log.info("could not open a browser context for %s: %s", host, exc)
+            return Page(
+                url=url, status=NETWORK_FAILED, html="",
+                error=f"context failed: {type(exc).__name__}: {exc}",
+            )
+
+        page = None
         try:
             page = await context.new_page()
 
             resp = await page.goto(
-                url, wait_until="domcontentloaded", timeout=self.settings.timeout * 1000
+                url,
+                wait_until="domcontentloaded",
+                timeout=self.settings.timeout * 1000,
+                referer=referer if referer and urlparse(referer).netloc == host else None,
             )
             try:
                 await page.wait_for_load_state("networkidle", timeout=5000)
@@ -604,6 +912,10 @@ class Fetcher:
             self.stats["rendered"] += 1
             status = resp.status if resp else 200
             html = html[: self.settings.max_bytes_per_page]
+
+            if 200 <= status < 300:
+                await self._adopt_cookies(context, host)
+
             # Worth caching more than a static page is: a render costs a
             # browser launch on our side and a full asset load on theirs.
             self.cache.put(
@@ -618,25 +930,80 @@ class Fetcher:
                 error=f"render failed: {type(exc).__name__}: {exc}",
             )
         finally:
-            await context.close()
+            # The page closes; the context outlives it so the cookies do too.
+            if page is not None:
+                try:
+                    await page.close()
+                except Exception as exc:  # pragma: no cover - best-effort cleanup
+                    log.debug("could not close page for %s: %s", url, exc)
 
 
-# DNS answers don't change between two attempts a second apart.
-_PERMANENT_ERRORS = (
-    "getaddrinfo failed",
-    "name or service not known",
-    "nodename nor servname",
-    "temporary failure in name resolution",
-    "no address associated with hostname",
+# Launch failures that mean the machine has no usable browser, as opposed to
+# one attempt going wrong. Only the former justifies disabling rendering for
+# the whole run. The "headless shell" wording catches the most common VM
+# mistake: `playwright install chromium` without `chromium-headless-shell`.
+_MISSING_BROWSER_MARKERS = (
+    "executable doesn't exist",
+    "please run the following command to download new browsers",
+    "playwright install",
+    "headless shell",
+    "no module named 'playwright'",
+    "cannot find module",
 )
 
 
-def _is_permanent(exc: Exception) -> bool:
-    """True when retrying this failure cannot plausibly help."""
-    if not isinstance(exc, httpx.ConnectError):
+# AWS WAF Bot Control's JS interstitial, served through CloudFront as a 405 or
+# 403 titled "Human Verification". Identified by the globals its challenge
+# script defines — the title alone is too generic to key off.
+#
+# Unlike a Cloudflare challenge, a browser does not get past this one. Measured
+# against a sample of these hosts: the challenge script runs to completion and
+# does issue a valid ``aws-waf-token``, and the request is still refused —
+# under an impersonated TLS handshake, under headless Chrome with stealth, and
+# under a real headful Chrome. Bot Control is scoring the client address, not
+# the browser, so a render cannot win and only costs a launch to find out.
+_AWS_WAF_MARKERS = (
+    "awswafcookiedomainlist",
+    "gokuprops",
+    "aws-waf-token",
+)
+
+
+def is_unsolvable_challenge(html: str) -> bool:
+    """True for a bot challenge no browser of ours will clear.
+
+    Deliberately narrow. Cloudflare and most JS interstitials *are* worth a
+    render, and widening this to "looks like a challenge" would throw away the
+    pages the browser path exists to recover.
+    """
+    if not html:
         return False
+    head = html[:4096].lower()
+    return any(marker in head for marker in _AWS_WAF_MARKERS)
+
+
+def _is_missing_browser(exc: Exception) -> bool:
+    if isinstance(exc, ImportError):
+        return True
     message = str(exc).lower()
-    return any(marker in message for marker in _PERMANENT_ERRORS)
+    return any(marker in message for marker in _MISSING_BROWSER_MARKERS)
+
+
+def _is_markup(content_type: str, body: str) -> bool:
+    """Whether a response is worth parsing, header first and body second.
+
+    Trusting ``Content-Type`` alone silently dropped real pages: a school host
+    serving its directory as ``text/plain``, ``application/octet-stream`` or
+    with no type at all is misconfigured, not useless. Sniffing the opening
+    bytes recovers those while still rejecting the PDFs and images that a
+    crawl of an athletics site turns up constantly.
+    """
+    if "html" in content_type or "xml" in content_type:
+        return True
+    if content_type and not content_type.startswith(("text/", "application/")):
+        return False  # image/*, audio/*, font/* — never markup
+    head = body[:2048].lstrip().lower()
+    return head.startswith(("<!doctype html", "<html", "<?xml", "<rss", "<feed"))
 
 
 def _visible_text_length(html: str) -> int:

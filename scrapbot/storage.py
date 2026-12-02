@@ -9,7 +9,7 @@ import os
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable
 
 from .config import Settings
 from .models import CSV_COLUMNS, Contact, Lead, School, SiteOutcome
@@ -110,7 +110,18 @@ def write_json(path: Path, payload: object) -> None:
     _write_atomic(path, json.dumps(payload, indent=2, ensure_ascii=False, sort_keys=False))
 
 
-def write_csv(path: Path, records: Iterable[Record], columns: list[str] | None = None) -> None:
+def write_csv(
+    path: Path,
+    records: Iterable[Record],
+    columns: list[str] | None = None,
+    extra: dict[str, Callable[[Record], object]] | None = None,
+) -> None:
+    """Write ``records`` as CSV.
+
+    ``extra`` supplies columns that are joined from another store rather than
+    held on the record itself — a contact's division belongs to its school, not
+    to the person.
+    """
     records = list(records)
     if columns is None:
         # Header comes from the record type, so a contacts CSV isn't written
@@ -122,7 +133,10 @@ def write_csv(path: Path, records: Iterable[Record], columns: list[str] | None =
         writer = csv.DictWriter(handle, fieldnames=columns, extrasaction="ignore")
         writer.writeheader()
         for record in records:
-            writer.writerow(record.to_row())
+            row = record.to_row()
+            for name, get in (extra or {}).items():
+                row[name] = get(record)
+            writer.writerow(row)
 
 
 class RecordStore:
@@ -133,6 +147,10 @@ class RecordStore:
 
     record_cls: type[Record] = Lead
     noun = "lead"
+
+    def csv_extra(self) -> dict:
+        """Columns joined from another store as the CSV is written."""
+        return {}
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
@@ -204,7 +222,7 @@ class RecordStore:
                 "leads": [lead.to_dict() for lead in leads],
             },
         )
-        write_csv(self.csv_path, leads, self.record_cls.COLUMNS)
+        write_csv(self.csv_path, leads, self.record_cls.COLUMNS, extra=self.csv_extra())
         if checkpoint:
             log.info("checkpoint: %d %s(s) saved so far", len(leads), self.noun)
         else:
@@ -231,6 +249,24 @@ class ContactStore(RecordStore):
     @property
     def csv_path(self) -> Path:
         return self.settings.contacts_csv_path
+
+    def csv_extra(self) -> dict:
+        """Join each person's division from the school store as we write.
+
+        Resolved at write time rather than held on the record, so the column is
+        correct for whatever the school store says today and a school changing
+        division never leaves 80 stale rows behind. A missing or unreadable
+        school store costs the column, not the write.
+        """
+        from . import aliases
+
+        try:
+            schools = SchoolStore(self.settings).load().sorted_leads()
+        except Exception:  # the people are the point; the join is a bonus
+            log.warning("could not read the school store — division left blank")
+            return {}
+        by_host = aliases.division_by_host(schools)
+        return {"division": lambda c: by_host.get(c.school_domain) or ""}
 
     def reconcile(
         self,
