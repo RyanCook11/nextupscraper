@@ -40,6 +40,11 @@ from .website import normalize_domain
 
 log = logging.getLogger("scrapbot.coaches")
 
+# Wall-clock ceiling for one site, discovery and fallbacks included. Generous:
+# a slow, penalised host with several browser renders can legitimately take
+# minutes. Past this it is stuck, not slow.
+SITE_TIMEOUT = 900
+
 
 @dataclass
 class Candidate:
@@ -94,7 +99,24 @@ DIRECTORY_HINTS = [
     ("coaches", 80),
     ("directory", 70),
     ("staff", 60),
+    # Small sites put the staff list on their contact page (athletics.bscc.edu).
+    # Lowest, so it only fills a slot nothing better claimed — and the page is
+    # still only kept if it parses into athletics staff.
+    ("contact-us", 50),
+    ("contact us", 50),
 ]
+
+# A college whose athletics lives as a section of its own site, not on a
+# separate host, may keep the staff list on that section's landing page.
+# Atlantic Cape's "Athletics Staff Directory" tab is just an anchor (#staff) to
+# a table on /athletics/ itself, and its homepage links nowhere closer. Only
+# the section root counts, scored below every directory hint, so it only gets
+# a slot the better candidates left free. The page is kept only if it parses
+# into athletics staff.
+_ATHLETICS_SECTION_RE = re.compile(
+    r"^/athletics(?:/(?:index\.(?:php|html?|aspx?))?)?$", re.I
+)
+ATHLETICS_SECTION_SCORE = 40
 
 # Column headers we understand, mapped to the Contact field they fill.
 COLUMN_ALIASES = {
@@ -113,6 +135,14 @@ COLUMN_ALIASES = {
     "phone number": "phone",
     "office phone": "phone",
     "contact": "phone",
+    # One cell holding the name with the phone and address under it, as on
+    # Atlantic Cape: "<strong>Jamal Edwards</strong><br>(609) 343-5043<br>
+    # <a href=mailto:…>". Read as "name" it came out as the whole run-on.
+    "name & contact": "name_contact",
+    "name and contact": "name_contact",
+    "name/contact": "name_contact",
+    "name / contact": "name_contact",
+    "contact information": "name_contact",
 }
 
 # A group heading is a sport if it looks like one; otherwise it's a department.
@@ -504,7 +534,21 @@ class CoachesSource(Source):
         async def worker(domain: str, direct: str | None) -> list[Contact]:
             async with semaphore:
                 try:
-                    return await self.scrape_site(fetcher, domain, direct)
+                    # One site that never answers must not freeze the sweep:
+                    # the other workers finish and the run waits forever.
+                    return await asyncio.wait_for(
+                        self.scrape_site(fetcher, domain, direct), SITE_TIMEOUT
+                    )
+                except asyncio.TimeoutError:
+                    log.warning("%s: gave up after %ds", domain, SITE_TIMEOUT)
+                    self.record(
+                        SiteOutcome(
+                            domain=domain,
+                            status=SiteOutcome.ERROR,
+                            detail=f"timed out after {SITE_TIMEOUT}s",
+                        )
+                    )
+                    return []
                 except Exception as exc:  # one broken site must not kill the run
                     log.exception("unhandled error scraping %s", domain)
                     self.record(
@@ -625,8 +669,10 @@ class CoachesSource(Source):
                         "%s refused us — trying the college's own site %s",
                         domain, university,
                     )
+                    # avoid: the college homepage may well link straight back
+                    # to the host that just refused us.
                     found = await self._find_directory(
-                        fetcher, university, attempts=attempts
+                        fetcher, university, attempts=attempts, avoid={domain}
                     )
                     if found is not None:
                         domain = university
@@ -753,6 +799,7 @@ class CoachesSource(Source):
         self, fetcher: Fetcher, domain: str, hop: int = 0,
         attempts: list[Page] | None = None,
         fallback: list[Candidate] | None = None,
+        avoid: set[str] | None = None,
     ) -> Candidate | None:
         """Try the well-known paths, then fall back to scoring homepage links.
 
@@ -808,7 +855,9 @@ class CoachesSource(Source):
             # another domain and isn't in the school store yet. One hop only —
             # an athletics site links back to the university, and without a cap
             # the two would bounce us around forever.
-            athletics = _athletics_host(tree, home.url, domain) if hop == 0 else None
+            athletics = (
+                _athletics_host(tree, home.url, domain, avoid=avoid) if hop == 0 else None
+            )
             if athletics:
                 log.info("following the athletics site link from %s to %s", domain, athletics)
                 hit = await self._find_directory(
@@ -825,7 +874,78 @@ class CoachesSource(Source):
             if hit is not None:
                 return hit
 
+            # The same idea on a college's own CMS, where athletics is just a
+            # section of the main site and each sport has one page with its
+            # coaches in a sidebar (cacc.edu).
+            hit = await self._section_sport_pages(fetcher, domain, tree, home.url, seen)
+            if hit is not None:
+                return hit
+
         return _coaches_only(general, domain)
+
+    async def _section_sport_pages(
+        self, fetcher: Fetcher, domain: str, home_tree, home_url: str, seen: list[Page]
+    ) -> Candidate | None:
+        """Homepage -> athletics section -> one page per sport, read together.
+
+        cacc.edu has no staff directory and no athletics host. Its homepage
+        links "Athletics" to /cacc-life/athletics, which links Baseball, Golf,
+        Softball and the rest, and each of those pages lists its own coaches.
+        The sport comes from the link that led to the page.
+        """
+        for section_url in _athletics_section_links(home_tree, home_url, domain):
+            section = next((p for p in seen if p.ok and p.url.rstrip("/") == section_url), None)
+            if section is None:
+                section = await fetcher.get(section_url)
+                seen.append(section)
+            if not section.ok:
+                continue
+            links = _sport_page_links(extract.parse(section.html), section.url, domain)
+            if not links:
+                continue
+
+            budget = max(0, self.settings.max_sport_pages - len(seen))
+            if len(links) > budget:
+                log.info(
+                    "%s: %d sport pages but only %d request(s) of budget left; "
+                    "raise --max-sport-pages to cover them all",
+                    domain, len(links), budget,
+                )
+                links = links[:budget]
+
+            contacts: list[Contact] = []
+            school: str | None = None
+            for url, sport in links:
+                page = await fetcher.get(url)
+                seen.append(page)
+                # One mailto is enough: golf has a single coach.
+                if not page.ok or not _looks_like_directory(page.html, 1):
+                    continue
+                tree = extract.parse(page.html)
+                school = school or self._school_name_map().get(domain) or _school_name(tree, domain)
+                for contact in parse_directory(tree, page.url, domain, school, self.name):
+                    # The page's sport, unless the title names a different one
+                    # ("Head Tennis Coach" on the Women's Tennis page is that
+                    # team's coach; a track coach on a combined page is not).
+                    named = sport_from_title(contact.title)
+                    if not named or named.lower() in sport.lower():
+                        contact.sport = sport
+                    else:
+                        contact.sport = named
+                    contact.department = None
+                    contacts.append(contact)
+
+            if contacts:
+                contacts = _dedupe(contacts)
+                log.info(
+                    "%s: %d coach(es) across %d sport page(s) under %s",
+                    domain, len(contacts), len(links), section.url,
+                )
+                return Candidate(
+                    page=section, contacts=contacts, school=school,
+                    athletics=is_athletics_directory(contacts),
+                )
+        return None
 
     async def _sport_coach_pages(
         self, fetcher: Fetcher, base: str, domain: str, home_tree, seen: list[Page]
@@ -902,6 +1022,15 @@ class CoachesSource(Source):
                 page = await fetcher.get(f"{scheme}://{host}/")
                 seen.append(page)
                 if page.ok:
+                    # Follow a cross-host redirect to wherever the site now
+                    # lives. athletics.greenville.edu 301s *every* path to the
+                    # bare greenvillepanthers.com homepage, dropping the path,
+                    # so probing it for /sports/baseball/coaches just fetched
+                    # the homepage again 35 times and reported no directory.
+                    final = urlparse(page.url)
+                    if final.netloc and final.netloc.lower() != host.lower():
+                        log.info("%s now lives at %s", domain, final.netloc)
+                        return f"{final.scheme or scheme}://{final.netloc}"
                     if host != domain:
                         log.info("%s only answers as %s", domain, host)
                     return f"{scheme}://{host}"
@@ -929,6 +1058,10 @@ def parse_directory(
         contacts = _parse_person_cards(tree, base_url, domain, school, source)
     if not contacts:
         contacts = _parse_cards(tree, base_url, domain, school, source)
+    if not contacts:
+        contacts = _parse_text_blocks(tree, base_url, domain, school, source)
+    if not contacts:
+        contacts = _parse_role_paragraphs(tree, base_url, domain, school, source)
     # Every layout reads from one page, so stamp it once here rather than
     # threading it through three parsers. This is the directory, not the
     # person's bio: it is what you open to check a value or see the row in
@@ -946,10 +1079,15 @@ def _parse_tables(
     for table in tree.css("table"):
         rows = table.css("tbody tr") or [r for r in table.css("tr") if r.css("td")]
         headers = _header_cells(table)
+        if _is_roster(headers):
+            continue
         mapping, group = _read_headers(headers, _body_width(rows))
-        if "name" not in mapping.values():
+        if "name" not in mapping.values() and "name_contact" not in mapping.values():
             continue
         group = group or _table_group(table) or _preceding_heading(table)
+        athletic = _table_says_athletics(table, group)
+        if athletic and group and _SELF_LABEL_RE.search(group):
+            group = None  # the table naming itself, not a department
 
         current = group
         for row in rows:
@@ -962,9 +1100,48 @@ def _parse_tables(
                 current = section
                 continue
             contact = _row_to_contact(row, mapping, current, base_url, domain, school, source)
-            if contact is not None:
-                out.append(contact)
+            if contact is None:
+                continue
+            if athletic and not contact.sport:
+                contact.sport = sport_from_title(contact.title)
+                if contact.sport:
+                    contact.notes.append(_TITLE_SPORT_NOTE)
+            out.append(contact)
     return out
+
+
+# A table that labels itself athletic — Atlantic Cape's caption is "Contact an
+# Atlantic Cape Athletics Staff Member" — is one, so its rows may take their
+# sport from the job title. Campus directories don't get this: their coaches
+# would push a faculty list past is_athletics_directory(), which is why the
+# title inference otherwise lives only in _coaches_only().
+_ATHLETIC_LABEL_RE = re.compile(r"\bathletics?\b", re.I)
+# ...and the heading that merely names the table is not anyone's department.
+_SELF_LABEL_RE = re.compile(r"\bathletics?\b.*\b(?:directory|staff\s+members?)\b", re.I)
+_TITLE_SPORT_NOTE = "sport read from the job title (no sport column)"
+
+
+# A team roster has a "Name" column too. cacc.edu puts the player table and the
+# coaches on the same sport page, and with the roster read as staff the coaches
+# were never reached: 30 players with no title and no email came out instead.
+_ROSTER_HEADERS = frozenset(
+    {
+        "hometown", "high school", "previous school", "last school",
+        "hometown/high school", "hometown / high school", "hometown / previous school",
+        "yr", "yr.", "year", "class", "cl", "cl.", "elig", "eligibility",
+        "ht", "ht.", "wt", "wt.", "height", "weight", "b/t", "bats/throws",
+    }
+)
+
+
+def _is_roster(headers: list[str]) -> bool:
+    return any(h.strip().lower() in _ROSTER_HEADERS for h in headers)
+
+
+def _table_says_athletics(table, group: str | None) -> bool:
+    caption = table.css_first("caption")
+    labels = [_text(caption) if caption is not None else "", group or ""]
+    return any(_ATHLETIC_LABEL_RE.search(label) for label in labels)
 
 
 def _section_label(row) -> str | None:
@@ -1034,8 +1211,28 @@ def _header_cells(table) -> list[str]:
     for row in head or table.css("tr"):
         cells = row.css("th")
         if len(cells) >= 2:  # a section divider is a single cell; a header isn't
-            return [_text(c) for c in cells]
+            return [_header_label(c) for c in cells]
     return []
+
+
+# Sidearm's generated column ids. The visible label is template text a school
+# can get wrong — bmcusports.com labels all four columns "Staff Photo", which
+# mapped nothing and parsed a 60-person directory to zero — but the id is what
+# each <td headers="..."> points at, so it stays true to the column.
+_SIDEARM_COLUMN_IDS = {
+    "col-fullname": "name",
+    "col-staff_title": "title",
+    "col-staff_email": "email",
+    "col-staff_phone": "phone",
+}
+
+
+def _header_label(cell) -> str:
+    """The header's text, or the column its Sidearm id names if the text is unknown."""
+    text = _text(cell)
+    if text.strip().lower() in COLUMN_ALIASES:
+        return text
+    return _SIDEARM_COLUMN_IDS.get((cell.attributes.get("id") or "").lower(), text)
 
 
 def _table_group(table) -> str | None:
@@ -1112,9 +1309,21 @@ def _row_to_contact(
     # Read the scripts before _text() strips them out of the cells.
     scripted = _emails_from_script(row)
     photo = _row_photo(row, base_url)
+    combined: list[str] = []
+    for i, field in mapping.items():
+        if field == "name_contact" and 0 <= i < len(cells):
+            combined = _cell_lines(cells[i])
     values = {
         field: _text(cells[i]) for i, field in mapping.items() if 0 <= i < len(cells)
     }
+    if combined:
+        name_line, rest = _split_name_cell(combined)
+        values.setdefault("name", name_line)
+        values["email"] = " ".join(filter(None, [values.get("email", "")] + rest))
+        if not values.get("phone"):
+            values["phone"] = next(
+                (line for line in rest if "@" not in line and extract.PHONE_RE.search(line)), ""
+            )
 
     name = values.get("name", "")
     if not name or SKIP_NAME_RE.match(name) or is_placeholder_name(name):
@@ -1131,7 +1340,15 @@ def _row_to_contact(
     for node in row.css("a[href]"):
         href = node.attributes.get("href") or ""
         if href.startswith("mailto:"):
-            _add_email(contact, href[len("mailto:"):].split("?")[0])
+            # When the link's own text is an address and differs from its
+            # href, the text is what visitors read and copy — the href is the
+            # copy-paste leftover. Atlantic Cape's women's basketball coach
+            # shows rwhite@ over a link to the previous coach's jmiller@.
+            shown = _text(node).lower()
+            if _email_ok(shown):
+                _add_email(contact, shown)
+            else:
+                _add_email(contact, href[len("mailto:"):].split("?")[0])
         elif href.startswith("tel:"):
             _add_phone(contact, href[len("tel:"):].split("?")[0])
         elif not contact.profile_url and _is_profile_link(href, domain):
@@ -1142,6 +1359,30 @@ def _row_to_contact(
     _add_phone(contact, values.get("phone", ""))
 
     return contact
+
+
+def _cell_lines(cell) -> list[str]:
+    """A cell's text one line per text run, so ``<br>`` breaks survive."""
+    for junk in cell.css("script, style, noscript, template"):
+        junk.decompose()
+    lines = []
+    for line in (cell.text(separator="\n") or "").splitlines():
+        line = re.sub(r"\s+", " ", line).strip()
+        if line:
+            lines.append(line)
+    return lines
+
+
+def _split_name_cell(lines: list[str]) -> tuple[str, list[str]]:
+    """``["Jamal Edwards", "(609) 343-5043", "j@x.edu"]`` -> name, the rest.
+
+    The name is the first line that carries no digits or address; anything
+    before it (a stray label) is dropped, everything after is contact detail.
+    """
+    for index, line in enumerate(lines):
+        if "@" not in line and not any(ch.isdigit() for ch in line):
+            return line, lines[index + 1:]
+    return "", lines
 
 
 # Sidearm's web-component staff directory. Every large athletics site now
@@ -1259,6 +1500,248 @@ def _parse_cards(
     return _drop_colleague_departments(out)
 
 
+# Site-builder text boxes, one per block of copy. Wix renders every staff entry
+# as its own rich-text box — athletics.bscc.edu lists its coaches that way on a
+# "Contact Us" page: a one-line box per section heading, then one box per person
+# reading "Steve Woodard - Baseball / street / city / phone / email".
+_TEXT_BLOCK_ROOTS = '[data-testid="richTextElement"], .wixui-rich-text'
+_TEXT_BLOCK_LINES = "p, h1, h2, h3, h4, h5, h6, li"
+# "Steve Woodard - Baseball", "Jane Doe | Head Coach".
+_NAME_SPLIT_RE = re.compile(r"\s+[-–—|]\s+")
+_ROLE_LINE_RE = re.compile(
+    r"\b(?:coach(?:es)?|director|coordinator|trainer|assistant|manager|"
+    r"administrator|secretary|specialist)\b",
+    re.I,
+)
+# "800.648.3271, ext. 5807": four Bevill State coaches share that switchboard,
+# so without the extension the number reaches none of them in particular.
+_EXTENSION_RE = re.compile(r"\s*,?\s*(?:ext\.?|extension|x)\s*(\d{1,6})\b", re.I)
+_PLURAL_ROLE_RE = re.compile(
+    r"\b(coach)es\b|\b(director|coordinator|trainer|assistant|manager|administrator)s\b",
+    re.I,
+)
+
+
+def _block_lines(node) -> list[str]:
+    """A text box's visible lines, whitespace collapsed, empty ones dropped."""
+    parts = node.css(_TEXT_BLOCK_LINES) or [node]
+    lines: list[str] = []
+    for part in parts:
+        text = re.sub(r"[\s\u200b\u200c\u200d\ufeff]+", " ", _text(part)).strip()
+        # "not in lines": a <p> inside an <li> matches twice with one text.
+        if text and text not in lines:
+            lines.append(text)
+    return lines
+
+
+def _looks_like_person_name(text: str) -> bool:
+    words = text.split()
+    if not 2 <= len(words) <= 5 or len(text) > 50:
+        return False
+    if any(ch.isdigit() for ch in text) or "@" in text:
+        return False
+    return all(w[0].isupper() or w[0] in "'\"(" for w in words)
+
+
+def _role_from_section(section: str | None) -> str | None:
+    """"HEAD COACHES" -> "Head Coach": a section heading as one person's role."""
+    if not section or not _ROLE_LINE_RE.search(section):
+        return None
+    role = _PLURAL_ROLE_RE.sub(lambda m: m.group(1) or m.group(2), section)
+    return role.title() if role.isupper() else role
+
+
+def _parse_text_blocks(
+    tree: HTMLParser, base_url: str, domain: str, school: str | None, source: str
+) -> list[Contact]:
+    """Last resort for site-builder pages: one free-text box per person.
+
+    No class names to go on, so a box is judged by its content. A box whose
+    first line reads as a name and which carries an email or a phone is a
+    person; a one-line box with neither is a section heading, and the role it
+    names ("Head Coaches") becomes the title of the people under it.
+
+    Emails come from the *visible* text first. Wix keeps a mailto link's target
+    when the text is edited, so bscc.edu shows "Steve.Woodard@BSCC.edu" over a
+    link to Coley.Blakeney — a previous coach. The href is only used when the
+    box shows no address at all.
+    """
+    out: list[Contact] = []
+    section: str | None = None
+    seen_nodes: set[int] = set()
+
+    for node in tree.css(_TEXT_BLOCK_ROOTS):
+        if any(ancestor.mem_id in seen_nodes for ancestor in _ancestors(node)):
+            continue
+        seen_nodes.add(node.mem_id)
+
+        lines = _block_lines(node)
+        if not lines:
+            continue
+        text = " ".join(lines)
+        emails = [a.lower() for a in extract.EMAIL_RE.findall(text) if _email_ok(a.lower())]
+        phone_lines = [
+            line for line in lines if "@" not in line and extract.PHONE_RE.search(line)
+        ]
+
+        if not emails and not phone_lines:
+            # A heading. Long copy (a donation blurb, a footer) is not one.
+            if len(lines) == 1 and len(lines[0]) <= 60 and _usable_group(lines[0]):
+                # "HEAD COACHES" is styling, not the name; store it readable.
+                section = lines[0].title() if lines[0].isupper() else lines[0]
+            continue
+        if len(lines) > 10:
+            continue  # a paragraph of prose that happens to mention an address
+
+        head, *rest = _NAME_SPLIT_RE.split(lines[0], maxsplit=1)
+        name, extra = head.strip(), (rest[0] if rest else "").strip()
+        if not _looks_like_person_name(name) or is_placeholder_name(name):
+            continue
+
+        # What follows the name is a role ("- Head Coach") or else the program
+        # ("- Baseball"). Not only SPORT_WORDS: Bevill State's "- Cheer" and
+        # "- Esports" are programs with coaches too. Failing both, a second
+        # line may spell the role out.
+        role = _role_from_section(section)
+        sport = extra if extra and not _ROLE_LINE_RE.search(extra) else None
+        title = extra if extra and not sport else None
+        if title is None and len(lines) > 1 and _ROLE_LINE_RE.search(lines[1]) and not any(
+            ch.isdigit() for ch in lines[1]
+        ):
+            title = lines[1]
+        if title is None:
+            title = f"{sport} {role}" if sport and role else (role or section)
+
+        contact = _make(name, sport or section, domain, school, source)
+        if sport and not contact.sport:  # a program _is_sport doesn't know
+            contact.sport, contact.department = sport, None
+        contact.title = clean_title(title) if title else None
+
+        for addr in emails:
+            _add_email(contact, addr)
+        if not emails:
+            for mail in node.css('a[href^="mailto:"]'):
+                _add_email(
+                    contact, (mail.attributes.get("href") or "")[len("mailto:"):].split("?")[0]
+                )
+        for line in phone_lines:
+            for match in extract.PHONE_RE.finditer(line):
+                raw = match.group(0)
+                ext = _EXTENSION_RE.match(line, match.end())
+                _add_phone(contact, f"{raw} {ext.group(1)}" if ext else raw)
+        for tel in node.css('a[href^="tel:"]'):
+            _add_phone(contact, (tel.attributes.get("href") or "")[len("tel:"):])
+        for link in node.css("a[href]"):
+            href = link.attributes.get("href") or ""
+            if not contact.profile_url and _is_profile_link(href, domain):
+                contact.profile_url = urljoin(base_url, href).split("?")[0]
+        out.append(contact)
+    return out
+
+
+_BR_RE = re.compile(r"<br\s*/?>", re.I)
+
+
+def _br_lines(node) -> list[str]:
+    """A block's lines as a visitor sees them: split on ``<br>`` and nothing else.
+
+    ``text(separator="\\n")`` breaks at every tag boundary, which cuts words
+    that a stray link splits. cacc.edu's volleyball coach reads
+    ``jmathews@cacc.edu`` but is written ``<a>j</a>mathews@cacc.edu``, and its
+    baseball phone is two ``tel:`` links, ``256-215-432`` and ``0``.
+    """
+    lines: list[str] = []
+    for fragment in _BR_RE.split(node.html or ""):
+        body = extract.parse(fragment).body
+        if body is None:
+            continue
+        for junk in body.css("script, style, noscript, template"):
+            junk.decompose()
+        # No separator: within one line, tags sit flush against each other
+        # on screen, and whatever spaces the author typed are text nodes.
+        text = body.text(separator="") or ""
+        text = re.sub(r"[\s ​‌‍﻿]+", " ", text).strip()
+        if text:
+            lines.append(text)
+    return lines
+
+
+def _is_role_line(text: str) -> bool:
+    return (
+        len(text) <= 80
+        and bool(_ROLE_LINE_RE.search(text))
+        and "@" not in text
+        and not any(ch.isdigit() for ch in text)
+    )
+
+
+def _parse_role_paragraphs(
+    tree: HTMLParser, base_url: str, domain: str, school: str | None, source: str
+) -> list[Contact]:
+    """One paragraph per person, the role and the name on separate lines.
+
+    cacc.edu's sport pages close with a "Contacts" box::
+
+        <p><strong>Head Baseball Coach</strong><br>Larry Thomas<br>
+           <a href="mailto:lthomas29@cacc.edu">lthomas29@cacc.edu</a></p>
+
+    No class names, no table, no heading per person; the only structure is the
+    line breaks. A paragraph counts when a role line and a name line sit
+    together (either order) and it carries an email or a phone, or the role
+    is a coaching one: a volunteer assistant is often listed with no contact
+    details at all, and is still a coach.
+
+    As in :func:`_parse_text_blocks`, the visible address and number win over
+    the link targets, which on these pages are often stale copy-paste.
+    """
+    out: list[Contact] = []
+    for node in tree.css("p"):
+        lines = _br_lines(node)
+        if not 2 <= len(lines) <= 6:
+            continue
+        first, second = lines[0], lines[1]
+        if _is_role_line(first) and _looks_like_person_name(second) and not _is_role_line(second):
+            title, name = first, second
+        elif _is_role_line(second) and _looks_like_person_name(first) and not _is_role_line(first):
+            name, title = first, second
+        else:
+            continue
+        if is_placeholder_name(name):
+            continue
+
+        rest = lines[2:]
+        emails = [
+            a.lower() for line in rest for a in extract.EMAIL_RE.findall(line) if _email_ok(a.lower())
+        ]
+        phone_lines = [line for line in rest if "@" not in line and extract.PHONE_RE.search(line)]
+        if not emails:
+            emails = [
+                (m.attributes.get("href") or "")[len("mailto:"):].split("?")[0].lower()
+                for m in node.css('a[href^="mailto:"]')
+            ]
+        if not emails and not phone_lines and not node.css('a[href^="tel:"]'):
+            if not is_coaching_title(title):
+                continue
+
+        contact = _make(name, None, domain, school, source)
+        contact.title = clean_title(title)
+        for addr in emails:
+            _add_email(contact, addr)
+        for line in phone_lines:
+            for match in extract.PHONE_RE.finditer(line):
+                ext = _EXTENSION_RE.match(line, match.end())
+                _add_phone(contact, f"{match.group(0)} {ext.group(1)}" if ext else match.group(0))
+        if not phone_lines:
+            for tel in node.css('a[href^="tel:"]'):
+                _add_phone(contact, (tel.attributes.get("href") or "")[len("tel:"):])
+        for link in node.css("a[href]"):
+            href = link.attributes.get("href") or ""
+            if not contact.profile_url and _is_profile_link(href, domain):
+                contact.profile_url = urljoin(base_url, href).split("?")[0]
+        out.append(contact)
+    return out
+
+
 # --- helpers -------------------------------------------------------------
 
 def _coaches_only(general: list[Candidate], domain: str) -> Candidate | None:
@@ -1319,6 +1802,8 @@ def _directory_links(tree: HTMLParser, base_url: str, domain: str) -> list[tuple
         for hint, weight in DIRECTORY_HINTS:
             if hint in haystack:
                 score = max(score, weight)
+        if not score and _ATHLETICS_SECTION_RE.match(parts.path or "/"):
+            score = ATHLETICS_SECTION_SCORE
         if score:
             scored[absolute] = max(scored.get(absolute, 0), score)
 
@@ -1339,11 +1824,14 @@ def _failure_outcome(domain: str, attempts: list[Page]) -> SiteOutcome:
 
     blocked = [p for p in attempts if p.blocked]
     if blocked:
-        codes = sorted({p.status for p in blocked})
+        codes = sorted({p.status for p in blocked if not p.challenged})
+        reasons = [f"HTTP {', '.join(map(str, codes))}"] if codes else []
+        if any(p.challenged for p in blocked):
+            reasons.append("bot-check page")
         return SiteOutcome(
             domain=domain,
             status=SiteOutcome.BLOCKED,
-            detail=f"server refused automated requests (HTTP {', '.join(map(str, codes))})",
+            detail=f"server refused automated requests ({'; '.join(reasons)})",
             url=blocked[0].url,
         )
 
@@ -1381,14 +1869,25 @@ def _failure_outcome(domain: str, attempts: list[Page]) -> SiteOutcome:
     )
 
 
-def _athletics_host(tree: HTMLParser, base_url: str, domain: str) -> str | None:
-    """The off-site athletics host a university homepage links to.
+def _athletics_host(
+    tree: HTMLParser, base_url: str, domain: str, avoid: set[str] | None = None
+) -> str | None:
+    """The separate athletics host a university homepage links to.
 
-    Athletics departments almost always sit on their own domain
+    Athletics departments usually sit on their own domain
     (``jsu.edu`` -> ``jaxstatesports.com``), so a link that leaves the
     university host under an "Athletics" label is the one worth following.
+
+    Many sit on a subdomain of the college instead —
+    ``carleton.edu`` -> ``athletics.carleton.edu``, and 85 schools in the
+    store besides. Those count too, but only when the link points at the
+    subdomain's front page or the subdomain is named like an athletics site:
+    ``calendar.x.edu/athletics`` is a feed, not where the staff live.
+    ``avoid`` holds hosts already tried, so a blocked athletics host isn't
+    picked straight back up off the college homepage.
     """
     root = domain.split(":")[0].removeprefix("www.").lower()
+    skip = {h.split(":")[0].removeprefix("www.").lower() for h in (avoid or ())}
     counts: dict[str, int] = {}
 
     for node in tree.css("a[href]"):
@@ -1402,8 +1901,12 @@ def _athletics_host(tree: HTMLParser, base_url: str, domain: str) -> str | None:
         if parts.scheme not in ("http", "https"):
             continue
         host = parts.netloc.split(":")[0].removeprefix("www.").lower()
-        if not host or host == root or host.endswith("." + root):
+        if not host or host == root or host in skip:
             continue
+        if host.endswith("." + root):
+            front_page = parts.path.strip("/").lower() in _FRONT_PAGE_PATHS
+            if not front_page and not _ATHLETICS_SUBDOMAIN_RE.match(host[: -len(root) - 1]):
+                continue
         if _NOT_ATHLETICS_HOST_RE.search(host):
             continue
         counts[host] = counts.get(host, 0) + 1
@@ -1420,6 +1923,13 @@ _NOT_ATHLETICS_HOST_RE = re.compile(
     r"ncaa\.com|ncaa\.org|espn\.com)$",
     re.I,
 )
+
+# The subdomain part of a college-hosted athletics site, as the store has them:
+# athletics.collin.edu, athletic.mineralarea.edu, sports.luther.edu,
+# gomarauders.avc.edu. Mascot subdomains (bobcats.phsc.edu) don't fit a
+# pattern; those are still followed when the link goes to their front page.
+_ATHLETICS_SUBDOMAIN_RE = re.compile(r"^(?:athletics?|sports?|go[a-z]+|[a-z]+sports)$", re.I)
+_FRONT_PAGE_PATHS = {"", "index.html", "index.htm", "index.aspx", "index.php", "landing/index"}
 
 
 # "Jr", "III", "PhD" — a comma before one of these is not a surname-first name.
@@ -1623,6 +2133,7 @@ _GENERIC_HEADING = re.compile(
         (?:campus\s*|employee\s*|faculty(?:\s*(?:and|&)\s*staff)?\s*|staff\s*)?
             (?:directory|listing|search(?:\s*results)?|index)
       | staff | coaches | contact\s*us | athletics
+      | contact\s+(?:an?|the|our)\s.*     # "Contact an Atlantic Cape Athletics Staff Member"
       | jump\s*to.* | skip\s*to.* | filter\s*by.* | sort\s*by.* | back\s*to\s*top
       | [A-Z0-9]\s*[-–—]\s*[A-Z0-9]      # "A-D", "0-9"
       | [A-Z]                            # a single letter bucket
@@ -1816,6 +2327,100 @@ def _sport_slugs(tree) -> list[str]:
     return sorted(slugs)[:MAX_SPORT_PAGES]
 
 
+# An athletics section inside the college's own site, wherever its CMS filed
+# it: cacc.edu keeps it at /cacc-life/athletics, which _ATHLETICS_SECTION_RE
+# (the site root's /athletics only) never sees.
+_SECTION_SEGMENTS = {"athletics", "athletic", "sports", "athletics-home"}
+_SECTION_TEXT_RE = re.compile(r"^(?:[\w&.'’-]+\s+){0,2}athletics?$", re.I)
+MAX_SECTION_PAGES = 2
+
+# Links off an athletics landing page that name a sport but aren't its page.
+_NOT_SPORT_PAGE_RE = re.compile(
+    r"\b(?:schedules?|rosters?|camps?|tickets?|stats|statistics|results|news|scores?|"
+    r"recruit\w*|archives?|prior|former|calendar|questionnaire|live|stream\w*|"
+    r"hall\s+of\s+fame|records?)\b",
+    re.I,
+)
+_DOCUMENT_EXT_RE = re.compile(r"\.(?:pdf|docx?|xlsx?|csv|pptx?|jpe?g|png|gif|zip)$", re.I)
+
+
+def _same_site(host: str, domain: str) -> bool:
+    root = domain.split(":")[0].removeprefix("www.").lower()
+    host = host.split(":")[0].removeprefix("www.").lower()
+    return host == root or host.endswith("." + root)
+
+
+def _page_link(href: str, base_url: str, domain: str):
+    """The parsed absolute URL of a same-site page link, else None."""
+    if not href or href.startswith(("mailto:", "tel:", "javascript:", "#")):
+        return None
+    parts = urlparse(urljoin(base_url, href).split("#")[0].split("?")[0])
+    if parts.scheme not in ("http", "https") or not _same_site(parts.netloc, domain):
+        return None
+    if _DOCUMENT_EXT_RE.search(parts.path):
+        return None
+    return parts
+
+
+def _athletics_section_links(tree, base_url: str, domain: str) -> list[str]:
+    """Same-site links to an athletics landing page, likeliest first."""
+    scored: dict[str, int] = {}
+    for node in tree.css("a[href]"):
+        parts = _page_link(node.attributes.get("href") or "", base_url, domain)
+        if parts is None:
+            continue
+        path = parts.path.rstrip("/")
+        if path.strip("/").lower() in _FRONT_PAGE_PATHS:
+            continue
+        segment = path.rsplit("/", 1)[-1].lower()
+        segment = re.sub(r"\.(?:php|html?|aspx?)$", "", segment)
+        text = re.sub(r"\s+", " ", node.text() or "").strip()
+        score = (2 if segment in _SECTION_SEGMENTS else 0) + (
+            1 if _SECTION_TEXT_RE.match(text) else 0
+        )
+        if score:
+            url = f"{parts.scheme}://{parts.netloc}{path}"
+            scored[url] = max(scored.get(url, 0), score)
+    ranked = sorted(scored.items(), key=lambda kv: (-kv[1], kv[0]))
+    return [url for url, _ in ranked[:MAX_SECTION_PAGES]]
+
+
+def _sport_page_links(tree, base_url: str, domain: str) -> list[tuple[str, str]]:
+    """``(url, sport)`` for each sport's own page linked from an athletics landing.
+
+    The sport is read from the link text ("Men's Tennis", "Baseball at CACC"),
+    failing that from the last path segment (``/women-tennis``). It is what
+    the page's coaches are filed under: a "Head Tennis Coach" listed on both
+    tennis pages coaches both teams, and the title alone can't say so.
+    """
+    here = urlparse(base_url).path.rstrip("/")
+    found: dict[str, tuple[str, str]] = {}
+    for node in tree.css("a[href]"):
+        parts = _page_link(node.attributes.get("href") or "", base_url, domain)
+        if parts is None:
+            continue
+        path = parts.path.rstrip("/")
+        if not path or path == here or path.strip("/").lower() in _FRONT_PAGE_PATHS:
+            continue
+        # cacc.edu links the same page as both cacc.edu and www.cacc.edu.
+        key = f"{parts.netloc.lower().removeprefix('www.')}{path.lower()}"
+        if key in found:
+            continue
+        text = re.sub(r"\s+", " ", node.text() or "").strip()
+        words = re.sub(r"[-_/]+", " ", path).strip()
+        # The whole path, not just its tail: cacc.edu's athletics page also
+        # links /about/news/post/10-cacc-golf-finishes-in-fifth-place-...
+        if _NOT_SPORT_PAGE_RE.search(text) or _NOT_SPORT_PAGE_RE.search(words):
+            continue
+        slug = path.rsplit("/", 1)[-1].replace("-", " ").replace("_", " ")
+        sport = sport_from_title(text) if len(text) <= 40 else None
+        if not sport and len(slug.split()) <= 4:  # a sport's slug, not a headline's
+            sport = sport_from_title(slug)
+        if sport:
+            found[key] = (f"{parts.scheme}://{parts.netloc}{path}", sport)
+    return list(found.values())[:MAX_SPORT_PAGES]
+
+
 def _looks_like_directory(html: str, min_signals: int = MIN_DIRECTORY_SIGNALS) -> bool:
     """Cheap check that a candidate page is a staff list, not a 200-page 404.
 
@@ -1832,6 +2437,12 @@ def _looks_like_directory(html: str, min_signals: int = MIN_DIRECTORY_SIGNALS) -
     # site came back "no staff directory found" while serving one.
     if lowered.count("s-person-card") >= min_signals:
         return True
+    # Wix text boxes: the address is in the visible text, and its mailto link
+    # may be missing or point at someone else (see _parse_text_blocks).
+    if "wixui-rich-text" in lowered:
+        addresses = {a for a in extract.EMAIL_RE.findall(lowered) if _email_ok(a)}
+        if len(addresses) >= min_signals:
+            return True
     return len(set(_PROFILE_LINK_RE.findall(lowered))) >= min_signals
 
 
