@@ -6,8 +6,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+import re
 import time
 from dataclasses import dataclass
+from functools import cached_property
 from urllib.parse import urlparse, urlunparse
 from urllib.robotparser import RobotFileParser
 
@@ -31,6 +33,35 @@ ROBOTS_BLOCKED = 999
 NETWORK_FAILED = 0
 
 
+# Bot checks that answer 200 instead of 403. apps.carleton.edu serves Google's
+# "Checking your browser - reCAPTCHA" interstitial with a 200, so it read as a
+# reachable site with no staff directory, and the blocked-host fallback to the
+# college's own site never ran. Judged on the <title> only: a real staff page
+# can load the reCAPTCHA script for a contact form, but it never *titles*
+# itself as a bot check.
+_CHALLENGE_TITLE_RE = re.compile(
+    r"checking your browser|just a moment\.\.\.|attention required|"
+    r"are you a (?:human|robot)|verify(?:ing)? (?:that )?you are (?:a )?human|"
+    r"human verification|security check|pardon our interruption|ddos-guard|"
+    r"captcha",
+    re.I,
+)
+_TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.I | re.S)
+# Google's hosted challenge page announces itself before any <title>.
+_CHALLENGE_MARKERS = ("google.com/recaptcha/challengepage",)
+
+
+def is_challenge_page(html: str) -> bool:
+    """True when a 2xx body is a bot-check interstitial, not the page asked for."""
+    if not html:
+        return False
+    match = _TITLE_RE.search(html)
+    if match and _CHALLENGE_TITLE_RE.search(match.group(1)):
+        return True
+    head = html[:4000].lower()
+    return any(marker in head for marker in _CHALLENGE_MARKERS)
+
+
 @dataclass
 class Page:
     url: str
@@ -42,14 +73,23 @@ class Page:
     from_cache: bool = False
     """True when this came off disk and cost the far end nothing."""
 
+    @cached_property
+    def challenged(self) -> bool:
+        """A 2xx whose body is a bot check — a refusal wearing a success code."""
+        return 200 <= self.status < 300 and is_challenge_page(self.html)
+
     @property
     def ok(self) -> bool:
-        return 200 <= self.status < 300 and bool(self.html)
+        return 200 <= self.status < 300 and bool(self.html) and not self.challenged
 
     @property
     def blocked(self) -> bool:
         """The server refused an automated client rather than failing."""
-        return self.status in (401, 403, 405, 406, 429) or self.status == 451
+        return (
+            self.status in (401, 403, 405, 406, 429)
+            or self.status == 451
+            or self.challenged
+        )
 
     @property
     def robots_blocked(self) -> bool:
@@ -63,6 +103,18 @@ class Page:
 # robots.txt is the one document a host may change specifically to tell us to
 # stop, so it gets a much shorter reuse window than a content page.
 ROBOTS_MAX_AGE = 86_400.0
+
+# Longest Retry-After we honour. Beyond this, waiting would stall a sweep for
+# the sake of one host, so the response is taken as the final answer instead.
+MAX_RETRY_AFTER = 60.0
+
+# Ceiling for a browser call that has no timeout of its own: opening or
+# closing a context, reading the DOM, shutting down. Chrome answers these in
+# milliseconds. One that takes this long means Chrome has stopped answering
+# altogether. Playwright would then wait forever, and every other site
+# queues behind the stuck one, so the browser is replaced instead.
+BROWSER_CALL_TIMEOUT = 30.0
+BROWSER_LAUNCH_TIMEOUT = 60.0
 
 
 class RobotsCache:
@@ -173,6 +225,7 @@ class Fetcher:
             "errors": 0,
             "cache_hits": 0,
             "throttled": 0,
+            "browser_restarts": 0,
         }
 
         # Human-mimicry: small random jitter added to delays
@@ -195,10 +248,10 @@ class Fetcher:
         return self
 
     async def __aexit__(self, *exc_info: object) -> None:
-        if self._browser is not None:
-            await self._browser.close()
-        if self._playwright is not None:
-            await self._playwright.stop()
+        # Bounded: an unanswering browser must not stop the run from writing
+        # its report on the way out.
+        await _shut_down_browser(self._browser, self._playwright)
+        self._browser = self._playwright = None
         if self._robots_client is not None:
             await self._robots_client.aclose()
 
@@ -248,7 +301,7 @@ class Fetcher:
         grown = min(current * self.settings.backoff_factor, self.settings.max_backoff)
         self._host_penalty[host] = grown
         if retry_after and retry_after > 0:
-            self._host_cooldown[host] = time.monotonic() + retry_after
+            self._host_cooldown[host] = time.monotonic() + min(retry_after, MAX_RETRY_AFTER)
         log.debug(
             "%s pushed back; delay multiplier now %.1fx%s",
             host,
@@ -295,7 +348,11 @@ class Fetcher:
         # Served from disk before anything else costs the far end a request —
         # and before the pacing delay, so a cached sweep runs at full speed.
         cached = self.cache.get(url)
-        if cached is not None:
+        # A bot check cached by an older build would replay the block forever;
+        # ask again instead.
+        if cached is not None and not (
+            isinstance(cached.body, str) and is_challenge_page(cached.body)
+        ):
             self.stats["cache_hits"] += 1
             log.debug("cache hit for %s (%.0fh old)", url, cached.age / 3600)
             return Page(
@@ -473,7 +530,14 @@ class Fetcher:
             elif 200 <= resp.status_code < 400:
                 self._relax(host)
 
-            if resp.status_code in (429, 500, 502, 503, 504) and attempt < self.settings.max_retries:
+            if retry_after is not None and retry_after > MAX_RETRY_AFTER:
+                # A server asking for an hour (or a day) is a refusal in all
+                # but name. Sleeping on it stalls the whole sweep silently.
+                log.info(
+                    "%s asked us to wait %.0fs — not waiting, giving up on it",
+                    url, retry_after,
+                )
+            elif resp.status_code in (429, 500, 502, 503, 504) and attempt < self.settings.max_retries:
                 sleep_for = retry_after if retry_after is not None else min(2**attempt, 8)
                 log.debug("%s returned %s, backing off %.1fs", url, resp.status_code, sleep_for)
                 await asyncio.sleep(sleep_for)
@@ -483,6 +547,13 @@ class Fetcher:
             if "html" not in ctype and "xml" not in ctype:
                 return Page(url=str(resp.url), status=resp.status_code, html="")
             html = resp.text[: self.settings.max_bytes_per_page]
+            page = Page(url=str(resp.url), status=resp.status_code, html=html)
+            if page.challenged:
+                # Same treatment as a 403: back off, and don't cache it — a
+                # cached bot check would stand in for the real page next run.
+                log.debug("%s answered %s with a bot check", url, resp.status_code)
+                self._penalize(host)
+                return page
             self.cache.put(
                 url,
                 status=resp.status_code,
@@ -490,7 +561,7 @@ class Fetcher:
                 final_url=str(resp.url),
                 content_type=ctype,
             )
-            return Page(url=str(resp.url), status=resp.status_code, html=html)
+            return page
 
         self.stats["errors"] += 1
         log.info("giving up on %s: %s", url, last_error)
@@ -519,21 +590,40 @@ class Fetcher:
                 # whatever we launch, so picking the newest keeps the two
                 # consistent.
                 chrome = find_chrome()
+                launch_opts: dict = {"headless": self.settings.headless, "args": args}
                 if chrome is not None:
                     path, version = chrome
                     log.debug("using Chrome %s at %s", ".".join(map(str, version)), path)
-                    self._browser = await self._playwright.chromium.launch(
-                        executable_path=path,
-                        headless=self.settings.headless,
-                        args=args,
-                    )
+                    launch_opts["executable_path"] = path
                 else:
                     log.debug("no system Chrome found; using bundled Chromium")
-                    self._browser = await self._playwright.chromium.launch(
-                        headless=self.settings.headless,
-                        args=args,
+                try:
+                    self._browser = await asyncio.wait_for(
+                        self._playwright.chromium.launch(**launch_opts),
+                        BROWSER_LAUNCH_TIMEOUT,
                     )
+                except BaseException:
+                    playwright, self._playwright = self._playwright, None
+                    await _shut_down_browser(None, playwright)
+                    raise
             return self._browser
+
+    async def _discard_browser(self, browser, during: str) -> None:
+        """Drop a browser that stopped answering, so the next render starts fresh.
+
+        Renders still in flight on the old browser time out on their own calls.
+        When they get here the browser is already replaced, and they do nothing.
+        """
+        async with self._browser_lock:
+            if browser is None or self._browser is not browser:
+                return
+            playwright = self._playwright
+            self._browser = self._playwright = None
+            self.stats["browser_restarts"] += 1
+        log.warning(
+            "browser stopped responding while %s; starting a fresh one", during
+        )
+        await _shut_down_browser(browser, playwright)
 
     async def _apply_stealth(self, context) -> None:
         """Patch the headless tells, if playwright-stealth is installed.
@@ -568,6 +658,11 @@ class Fetcher:
 
         try:
             browser = await self._ensure_browser()
+        except TimeoutError:
+            # Slow to start this once; not a reason to give up on browsers.
+            log.warning("browser took over %.0fs to start; skipping render of %s",
+                        BROWSER_LAUNCH_TIMEOUT, url)
+            return Page(url=url, status=NETWORK_FAILED, html="", error="browser launch timed out")
         except Exception as exc:  # playwright missing / browser not installed
             log.warning(
                 "browser rendering unavailable (%s). Run: playwright install chromium", exc
@@ -577,39 +672,63 @@ class Fetcher:
                 url=url, status=NETWORK_FAILED, html="", error=f"browser unavailable: {exc}"
             )
 
+        # Every call below goes through bounded(). Playwright's own timeouts
+        # are enforced by the browser, so they never fire once Chrome itself
+        # has stopped answering. Python's timeouts still do.
+        def bounded(aw, seconds: float = BROWSER_CALL_TIMEOUT):
+            return asyncio.wait_for(aw, seconds)
+
+        unresponsive = False
         context_opts = profile.to_playwright_context_options()
-
-        context = await browser.new_context(**context_opts)
-
-        # Optional stealth patches (pip install playwright-stealth). Applied to
-        # the *context*, so the init scripts land on every page it opens rather
-        # than only the first one. Without this, headless Chrome has no
-        # ``window.chrome`` and no ``navigator.plugins`` — both are the first
-        # things a detector looks at after ``navigator.webdriver``.
-        await self._apply_stealth(context)
+        try:
+            context = await bounded(browser.new_context(**context_opts))
+        except TimeoutError:
+            await self._discard_browser(browser, f"opening a page for {url}")
+            return Page(url=url, status=NETWORK_FAILED, html="", error="browser stopped responding")
 
         try:
-            page = await context.new_page()
+            # Optional stealth patches (pip install playwright-stealth). Applied
+            # to the *context*, so the init scripts land on every page it opens
+            # rather than only the first one. Without this, headless Chrome has
+            # no ``window.chrome`` and no ``navigator.plugins`` — both are the
+            # first things a detector looks at after ``navigator.webdriver``.
+            await bounded(self._apply_stealth(context))
 
-            resp = await page.goto(
-                url, wait_until="domcontentloaded", timeout=self.settings.timeout * 1000
+            page = await bounded(context.new_page())
+
+            resp = await bounded(
+                page.goto(
+                    url, wait_until="domcontentloaded", timeout=self.settings.timeout * 1000
+                ),
+                self.settings.timeout + BROWSER_CALL_TIMEOUT,
             )
             try:
-                await page.wait_for_load_state("networkidle", timeout=5000)
+                await bounded(page.wait_for_load_state("networkidle", timeout=5000))
+            except TimeoutError:
+                raise
             except Exception:
                 pass  # networkidle is a nice-to-have, not a requirement
 
-            html = await page.content()
+            html = await bounded(page.content())
             self.stats["requests"] += 1
             self.stats["rendered"] += 1
             status = resp.status if resp else 200
             html = html[: self.settings.max_bytes_per_page]
+            result = Page(url=page.url, status=status, html=html, rendered=True)
             # Worth caching more than a static page is: a render costs a
             # browser launch on our side and a full asset load on theirs.
-            self.cache.put(
-                url, status=status, body=html, final_url=page.url, rendered=True
-            )
-            return Page(url=page.url, status=status, html=html, rendered=True)
+            # Unless the browser got the bot check too.
+            if not result.challenged:
+                self.cache.put(
+                    url, status=status, body=html, final_url=page.url, rendered=True
+                )
+            return result
+        except TimeoutError:
+            # Ours, not Playwright's: playwright raises its own TimeoutError
+            # class, which is not the builtin.
+            unresponsive = True
+            self.stats["errors"] += 1
+            return Page(url=url, status=NETWORK_FAILED, html="", error="browser stopped responding")
         except Exception as exc:
             self.stats["errors"] += 1
             log.info("render failed for %s: %s", url, exc)
@@ -618,7 +737,42 @@ class Fetcher:
                 error=f"render failed: {type(exc).__name__}: {exc}",
             )
         finally:
-            await context.close()
+            # Also runs when the site's own time limit cancels us. An unbounded
+            # close here kept cancelled sites stuck and their worker slots taken.
+            try:
+                await bounded(context.close())
+            except TimeoutError:
+                unresponsive = True
+            except Exception:
+                pass
+            if unresponsive:
+                await self._discard_browser(browser, f"rendering {url}")
+
+
+async def _shut_down_browser(browser, playwright) -> None:
+    """Close a browser and its Playwright driver, without waiting forever.
+
+    When Chrome has stopped answering, close() and stop() hang like every other
+    call. Killing the driver process closes the pipe Chrome was launched on, and
+    that makes Chrome exit as well.
+    """
+    if browser is not None:
+        try:
+            await asyncio.wait_for(browser.close(), BROWSER_CALL_TIMEOUT)
+        except Exception:  # shutting down; nothing to recover
+            pass
+    if playwright is None:
+        return
+    try:
+        await asyncio.wait_for(playwright.stop(), BROWSER_CALL_TIMEOUT)
+    except Exception:  # shutting down; nothing to recover
+        pass
+    try:
+        proc = playwright._impl_obj._connection._transport._proc
+        if proc.returncode is None:
+            proc.kill()
+    except Exception:  # private API; best effort only
+        pass
 
 
 # DNS answers don't change between two attempts a second apart.
