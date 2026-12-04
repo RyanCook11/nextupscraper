@@ -241,6 +241,27 @@ def test_a_host_that_only_answers_as_www_is_still_found(monkeypatch):
     assert any(u.startswith("https://www.") for u in tried)
 
 
+def test_a_host_that_redirects_elsewhere_is_probed_at_its_new_home():
+    """athletics.greenville.edu 301s every path to the bare
+    greenvillepanthers.com homepage, dropping the path. Probing the old host
+    for directory pages just fetched the homepage again and again."""
+    import asyncio
+    from scrapbot.cli import build_parser, settings_from_args
+    from scrapbot.net import Page
+    from scrapbot.sources.coaches import CoachesSource
+
+    class FakeFetcher:
+        async def get(self, url):
+            return Page(url="https://greenvillepanthers.com/", status=200,
+                        html="<html><body>ok</body></html>")
+
+    args = build_parser().parse_args(["stats"])
+    source = CoachesSource(settings_from_args(args), args)
+    base = asyncio.run(source._working_base(FakeFetcher(), "athletics.greenville.edu", []))
+
+    assert base == "https://greenvillepanthers.com"
+
+
 def test_a_403_is_not_retried_under_www(monkeypatch):
     """A 403 means the host exists and is refusing us. Trying the other
     spelling would only collect a second 403 and slow every blocked site down."""

@@ -393,8 +393,80 @@ JS_BUILT_DIRECTORY = """<!doctype html>
 </body></html>
 """
 
+# What apps.carleton.edu serves instead of its site: Google's hosted reCAPTCHA
+# interstitial, with a 200. Trimmed, but the parts detection keys on are real.
+BOT_CHECK = """<!doctype html><html lang="en-US" dir="ltr"><head>
+<base href="https://www.google.com/recaptcha/challengepage/">
+<script nonce="x">window['ppConfig'] = {productName: 'RecaptchaChallengePageUi'};</script>
+<title>Checking your browser - reCAPTCHA</title>
+</head><body><div id="challenge"></div></body></html>
+"""
+
+# athletics.bscc.edu/contact-us, cut down: Wix puts each staff entry in its own
+# rich-text box with no class that says "person". Two things here are copied
+# from the live site on purpose: the mailto behind Steve Woodard's address is a
+# previous coach's, and four people share one switchboard number, told apart
+# only by extension.
+WIX_TEXT_BLOCKS = """<!doctype html>
+<html><head><meta name="generator" content="Wix.com Website Builder">
+<title>CONTACT US | Bevill State Athletics</title></head><body>
+<div data-testid="richTextElement" class="wixui-rich-text"><h1 class="wixui-rich-text__text">BSCC ATHLETIC STAFF</h1></div>
+<div data-testid="richTextElement" class="wixui-rich-text"><p class="wixui-rich-text__text"><span>ATHLETIC DIRECTOR</span></p></div>
+<div data-testid="richTextElement" class="wixui-rich-text">
+  <p class="wixui-rich-text__text"><span style="font-weight:bold;">Chris Harris</span></p>
+  <p class="wixui-rich-text__text">1411 Indiana Avenue</p>
+  <p class="wixui-rich-text__text">Jasper, AL 35501</p>
+  <p class="wixui-rich-text__text">205.648.3271, ext. 5743</p>
+  <p class="wixui-rich-text__text"><a href="mailto:Max.Weaver@BSCC.edu"><span>Chris.Harris@BSCC.edu</span></a></p>
+</div>
+<div data-testid="richTextElement" class="wixui-rich-text"><p class="wixui-rich-text__text"><span>HEAD COACHES</span></p></div>
+<div data-testid="richTextElement" class="wixui-rich-text">
+  <p class="wixui-rich-text__text"><span style="font-weight:bold;">Steve Woodard - Baseball</span></p>
+  <p class="wixui-rich-text__text">2631 Temple Avenue North</p>
+  <p class="wixui-rich-text__text">Fayette, AL 35555</p>
+  <p class="wixui-rich-text__text">256.214.1277</p>
+  <p class="wixui-rich-text__text"><a href="mailto:Coley.Blakeney@BSCC.edu"><span>Steve.Woodard@BSCC.edu</span></a></p>
+</div>
+<div data-testid="richTextElement" class="wixui-rich-text">
+  <p class="wixui-rich-text__text"><span style="font-weight:bold;">Billy Conner - Basketball</span></p>
+  <p class="wixui-rich-text__text">1411 Indiana Avenue</p>
+  <p class="wixui-rich-text__text">800.648.3271, ext. 5807</p>
+  <p class="wixui-rich-text__text"><a href="mailto:Kelly.Cheatham@BSCC.edu"><span>Billy.Conner@BSCC.edu</span></a></p>
+</div>
+<div data-testid="richTextElement" class="wixui-rich-text">
+  <p class="wixui-rich-text__text"><span style="font-weight:bold;">Beth Borders &nbsp; - Cheer</span></p>
+  <p class="wixui-rich-text__text">1411 Indiana Avenue</p>
+  <p class="wixui-rich-text__text"><a href="mailto:danielle.cohoon@bscc.edu"><span>beth.borders@BSCC.edu</span></a></p>
+</div>
+<div data-testid="richTextElement" class="wixui-rich-text">
+  <p class="wixui-rich-text__text"><span style="font-weight:bold;">Mike Avery - Esports</span></p>
+  <p class="wixui-rich-text__text">800.648.3271, ext. 5309</p>
+  <p class="wixui-rich-text__text"><a href="mailto:Mike.Avery@BSCC.edu">Mike.Avery@BSCC.edu</a></p>
+</div>
+<div data-testid="richTextElement" class="wixui-rich-text">
+  <p class="wixui-rich-text__text"><span style="font-weight:bold;">Chris Harris - Softball</span></p>
+  <p class="wixui-rich-text__text">101 State Street</p>
+  <p class="wixui-rich-text__text">800.648.3271, ext. 5743</p>
+  <p class="wixui-rich-text__text"><a href="mailto:Chris.Harris@BSCC.edu">Chris.Harris@BSCC.edu</a></p>
+</div>
+<div data-testid="richTextElement" class="wixui-rich-text">
+  <p class="wixui-rich-text__text"><span style="font-weight:bold;">Bobby Daniels - Volleyball</span></p>
+  <p class="wixui-rich-text__text">800.648.3271, ext. 5172</p>
+  <p class="wixui-rich-text__text"><a href="mailto:coach.daniels@bscc.edu">coach.daniels@bscc.edu</a></p>
+  <p class="wixui-rich-text__text"><a href="mailto:Charlotte.Beasley@BSCC.edu">&#8203;</a></p>
+</div>
+<div data-testid="richTextElement" class="wixui-rich-text"><p class="wixui-rich-text__text"><a href="/_files/eada.pdf">EADA Report</a></p></div>
+<div data-testid="richTextElement" class="wixui-rich-text">
+  <p class="wixui-rich-text__text">If you or your company/organization would like to donate to the Bevill State Athletics programs, please contact BSCC Athletic Director Chris Harris at 800.648.3271 ext. 5743</p>
+  <p class="wixui-rich-text__text">or by email at <a href="mailto:Chris.Harris@BSCC.edu">Chris.Harris@BSCC.edu</a>. Thank you!</p>
+</div>
+<div data-testid="richTextElement" class="wixui-rich-text"><p class="wixui-rich-text__text">&copy; 2022 BEVILL STATE COMMUNITY COLLEGE.</p></div>
+</body></html>
+"""
+
 PAGES = {
     "/": HOME,
+    "/bot-check": BOT_CHECK,
     "/whoami": WHOAMI,
     "/sidearm-cards": SIDEARM_PERSON_CARDS,
     "/js-directory": JS_BUILT_DIRECTORY,
@@ -552,3 +624,100 @@ HEADING_PER_SPORT = """<!doctype html>
   </table>
 </body></html>
 """
+
+
+# Central Alabama Community College (cacc.edu): no staff directory and no
+# athletics host. Homepage -> /cacc-life/athletics -> one page per sport, each
+# with a player roster table and a "Contacts" box of <p> blocks. Trimmed from
+# the live pages; the traps are kept as found — the roster's "Name" column, a
+# phone split over two tel: links (one of them wrong), a mailto pointing at a
+# previous coach, and one coach listed on both tennis pages.
+CACC_HOME = """<!doctype html>
+<html><head><title>Central Alabama Community College</title></head><body>
+  <nav><a href="/about/faculty-staff-directory">Directory</a></nav>
+  <a href="&#x2f;cacc-life&#x2f;athletics"><span>Athletics</span></a>
+  <a href="/cacc-life/clubs-organizations">Clubs</a>
+</body></html>
+"""
+
+CACC_ATHLETICS = """<!doctype html>
+<html><head><title>Athletics | Central Alabama Community College</title></head><body>
+  <ul>
+    <li><a href="/cacc-life/baseball">Baseball</a></li>
+    <li><a href="/cacc-life/volleyball">Volleyball</a></li>
+    <li><a href="/cacc-life/tennis">Men's Tennis</a></li>
+    <li><a href="/cacc-life/women-tennis">Women's Tennis</a></li>
+    <li><a href="/cacc-life/theatre">Theatre &amp; Performing Arts</a></li>
+  </ul>
+  <h1>Athletics</h1>
+  <p><a class="btn" href="/cacc-life/baseball">Baseball at CACC</a></p>
+  <p><a class="btn" href="https://www.cacc.edu/cacc-life/volleyball">Volleyball at CACC</a></p>
+  <a href="/about/news/post/10-cacc-golf-finishes-in-fifth-place">
+    <img src="/img/golf.jpg" alt=""></a>
+  <a href="/content/userfiles/files/2025%20Fall%20Baseball%20Schedule.xlsx">Baseball Schedule</a>
+</body></html>
+"""
+
+CACC_BASEBALL = """<!doctype html>
+<html><head><title>Baseball | Central Alabama Community College</title></head><body>
+  <h1>Baseball</h1>
+  <table>
+    <thead><tr><th>Name</th><th>Hometown</th><th>Year</th></tr></thead>
+    <tbody>
+      <tr><td># 21 Dalton Fink</td><td>Oxford, AL</td><td>FR</td></tr>
+      <tr><td># 23 Chance Lumpkin</td><td>Alexander City, AL</td><td>SO</td></tr>
+    </tbody>
+  </table>
+  <div class="card-yellow-border">
+    <h3 class="h5">Resources</h3>
+    <ul><li><a href="https://www.cacc.edu/cacc-life/baseball-prior-years">Former Rosters</a></li></ul>
+  </div>
+  <div class="card-yellow-border">
+    <h3 class="h5">Contacts</h3>
+    <p class="leading-loose"><strong>Head Baseball Coach</strong><br />
+    Larry Thomas<br />
+    <a href="mailto:lthomas29@cacc.edu">lthomas29@cacc.edu</a></p>
+
+    <p class="leading-loose"><strong>Assistant Coach</strong><br />
+    Zachary Dew<br />
+    <a href="mailto:zdew@cacc.edu">zdew@cacc.edu</a><br />
+    <a href="tel:256-215-4323">256-215-432</a><a href="tel:256-215-4320">0</a></p>
+
+    <p class="leading-loose"><strong>Volunteer Assistant Baseball Coach</strong><br />
+    Toby Thomas</p>
+  </div>
+</body></html>
+"""
+
+CACC_VOLLEYBALL = """<!doctype html>
+<html><head><title>Volleyball | Central Alabama Community College</title></head><body>
+  <h1>Volleyball</h1>
+  <div class="card-yellow-border">
+    <h3 class="h5">Contacts</h3>
+    <p class="leading-loose"><b>Head Volleyball Coach</b><br />
+    Julianne Mathews<br />
+    <a href="mailto:jdaniels@cacc.edu">j</a>mathews@cacc.edu<br />
+    &nbsp;</p>
+  </div>
+</body></html>
+"""
+
+CACC_TENNIS = """<!doctype html>
+<html><head><title>Tennis | Central Alabama Community College</title></head><body>
+  <div class="card-yellow-border">
+    <h3 class="h5">Contacts</h3>
+    <p class="leading-loose"><strong>Head Tennis Coach</strong><br />
+    Justin McQueen<br />
+    <a href="mailto:jmcqueen@cacc.edu">jmcqueen@cacc.edu</a></p>
+  </div>
+</body></html>
+"""
+
+CACC_PAGES = {
+    "/": CACC_HOME,
+    "/cacc-life/athletics": CACC_ATHLETICS,
+    "/cacc-life/baseball": CACC_BASEBALL,
+    "/cacc-life/volleyball": CACC_VOLLEYBALL,
+    "/cacc-life/tennis": CACC_TENNIS,
+    "/cacc-life/women-tennis": CACC_TENNIS,
+}

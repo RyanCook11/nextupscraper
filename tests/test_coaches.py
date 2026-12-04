@@ -877,3 +877,90 @@ def test_a_heading_above_each_table_names_the_sport():
     assert people["Matt Johnson"].sport is None
     assert people["Matt Johnson"].department == "Administration"
     assert is_athletics_directory(list(people.values()))
+
+
+# Atlantic Cape: the athletics landing page carries the whole staff list as one
+# table — no sport column, name and contact details stacked in one cell, and a
+# women's basketball link still pointing at the previous coach's address.
+NAME_AND_CONTACT_TABLE = """<html><body>
+  <button>Atlantic Cape Athletics Staff Directory</button>
+  <div id="staff"></div>
+  <table><caption>Contact an Atlantic Cape Athletics Staff Member</caption>
+    <thead><tr><th scope="col">Position</th><th scope="col">Name &amp; Contact</th></tr></thead>
+    <tbody>
+      <tr><td>Athletic Director</td>
+          <td><strong>Jamal Edwards<br/></strong>(609) 343-5043<br/>
+              <a href="mailto:jedwards@atlanticcape.edu">jedwards@atlanticcape.edu</a></td></tr>
+      <tr><td>Baseball Head Coach</td>
+          <td><strong>Alex Tafaro</strong><br/>
+              <a href="mailto:atafaro@atlanticcape.edu">atafaro@atlanticcape.edu</a></td></tr>
+      <tr><td>Women's Basketball Head Coach</td>
+          <td><strong>Ricky White, Jr.</strong><br/>
+              <a href="mailto:jmiller@atlanticcape.edu">rwhite@atlanticcape.edu</a></td></tr>
+    </tbody>
+  </table>
+</body></html>"""
+
+
+def test_a_name_and_contact_column_is_split_into_its_parts():
+    from scrapbot.sources.coaches import is_athletics_directory
+
+    people = {c.name: c for c in _parse(NAME_AND_CONTACT_TABLE, "atlanticcape.edu")}
+    assert set(people) == {"Jamal Edwards", "Alex Tafaro", "Ricky White, Jr."}
+
+    ad = people["Jamal Edwards"]
+    assert ad.title == "Athletic Director"
+    assert ad.emails == ["jedwards@atlanticcape.edu"]
+    assert ad.phones == ["+1 609 343 5043"]
+    assert ad.department is None      # the table naming itself is no department
+
+    # The caption says athletics, so the title is trusted for the sport.
+    assert people["Alex Tafaro"].sport == "Baseball"
+    assert is_athletics_directory(list(people.values()))
+
+
+def test_a_mailto_whose_text_is_another_address_trusts_the_text():
+    people = {c.name: c for c in _parse(NAME_AND_CONTACT_TABLE, "atlanticcape.edu")}
+    assert people["Ricky White, Jr."].emails == ["rwhite@atlanticcape.edu"]
+
+
+def test_an_athletics_section_on_the_college_site_is_a_directory_candidate():
+    from scrapbot.sources.coaches import _directory_links
+
+    tree = extract.parse("""<html><body>
+      <a href="/directory/index.php">Directory</a>
+      <a href="/athletics/index.php">Athletics</a>
+      <a href="/athletics/baseball/schedule.php">Baseball Schedule</a>
+    </body></html>""")
+    links = dict((u, s) for s, u in _directory_links(tree, "https://cc.edu/", "cc.edu"))
+    assert links["https://cc.edu/athletics/index.php"] < links["https://cc.edu/directory/index.php"]
+    assert "https://cc.edu/athletics/baseball/schedule.php" not in links   # section root only
+
+
+# bmcusports.com: a stock Sidearm table whose template labels every column
+# "Staff Photo". Only the generated <th id> says which column is which.
+MISLABELLED_SIDEARM = """<html><body><table class="sidearm-table">
+  <thead><tr>
+    <th id="col-fullname" scope="col"><span>Staff Photo</span></th>
+    <th id="col-staff_title" scope="col"><span>Staff Photo</span></th>
+    <th id="col-staff_email" scope="col"><span>Staff Photo</span></th>
+    <th id="col-staff_phone" scope="col"><span>Staff Photo</span></th>
+  </tr></thead>
+  <tbody>
+    <tr class="sidearm-staff-category"><th scope="colgroup" colspan="4">Baseball</th></tr>
+    <tr class="sidearm-staff-member">
+      <td headers="col-fullname"><a href="/staff-directory/taylor-clark/12">Taylor Clark</a></td>
+      <td headers="col-staff_title">Head Coach</td>
+      <td headers="col-staff_email"><a href="mailto:tclark@bmc.edu">tclark@bmc.edu</a></td>
+      <td headers="col-staff_phone"><a href="tel:662.678.6505">662.678.6505</a></td>
+    </tr>
+  </tbody>
+</table></body></html>"""
+
+
+def test_sidearm_column_ids_rescue_mislabelled_headers():
+    people = {c.name: c for c in _parse(MISLABELLED_SIDEARM, "bmcusports.com")}
+    assert set(people) == {"Taylor Clark"}
+    assert people["Taylor Clark"].title == "Head Coach"
+    assert people["Taylor Clark"].sport == "Baseball"
+    assert people["Taylor Clark"].emails == ["tclark@bmc.edu"]
