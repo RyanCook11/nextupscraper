@@ -1,0 +1,17 @@
+[Unit]
+Description=scrapbot: scrape every school if a run is due, back up to S3, power off
+Wants=network-online.target
+# Stopped before the network goes down, so the S3 backup on the way out works.
+After=network-online.target
+
+[Service]
+# simple, not oneshot: a three-day oneshot would hold up boot.
+Type=simple
+User=__APP_USER__
+WorkingDirectory=__APP_DIR__
+ExecStart=/bin/bash __APP_DIR__/deploy/aws/run-scrape.sh
+# Room for the S3 backup after a stop or the run-time watchdog.
+TimeoutStopSec=15min
+
+[Install]
+WantedBy=multi-user.target
