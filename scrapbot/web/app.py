@@ -10,8 +10,14 @@ import io
 import json
 from pathlib import Path
 
-from fastapi import FastAPI, Query
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
+from fastapi import Depends, FastAPI, Query
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    Response,
+    StreamingResponse,
+)
 from pydantic import BaseModel
 
 from .. import models, storage
@@ -482,8 +488,7 @@ def create_app(settings: Settings) -> FastAPI:
             return {"error": "unknown run"}
         return json.loads(meta.read_text(encoding="utf-8"))
 
-    @app.get("/api/export.csv")
-    def api_export(
+    def _export_rows(
         dataset: str = "leads",
         search: str | None = None,
         industry: str | None = None,
@@ -540,22 +545,45 @@ def create_app(settings: Settings) -> FastAPI:
                 records = [lead for lead in records if lead.has_open_roles]
             columns = CSV_COLUMNS
 
+        rows = []
+        for record in records:
+            row = record.to_row()
+            # Columns joined from another store rather than held on the record.
+            row.update({name: get(record) for name, get in extra.items()})
+            rows.append(row)
+        return dataset, columns, rows
+
+    # The CSV and Excel downloads share one set of filters and one row
+    # builder, so the two files can never disagree about what's in them.
+    @app.get("/api/export.csv")
+    def api_export(export: tuple = Depends(_export_rows)):
+        dataset, columns, rows = export
         buffer = io.StringIO()
         import csv as _csv
 
         writer = _csv.DictWriter(buffer, fieldnames=columns, extrasaction="ignore")
         writer.writeheader()
-        for record in records:
-            row = record.to_row()
-            # Columns joined from another store rather than held on the record.
-            row.update({name: get(record) for name, get in extra.items()})
-            writer.writerow(row)
-        buffer.seek(0)
+        writer.writerows(rows)
         return StreamingResponse(
             iter([buffer.getvalue()]),
             media_type="text/csv",
             headers={
                 "Content-Disposition": f'attachment; filename="scrapbot-{dataset}.csv"'
+            },
+        )
+
+    @app.get("/api/export.xlsx")
+    def api_export_xlsx(export: tuple = Depends(_export_rows)):
+        from ..xlsx import XLSX_MEDIA_TYPE, write_xlsx
+
+        dataset, columns, rows = export
+        buffer = io.BytesIO()
+        write_xlsx(buffer, columns, rows, sheet_title=dataset.capitalize())
+        return Response(
+            content=buffer.getvalue(),
+            media_type=XLSX_MEDIA_TYPE,
+            headers={
+                "Content-Disposition": f'attachment; filename="scrapbot-{dataset}.xlsx"'
             },
         )
 
