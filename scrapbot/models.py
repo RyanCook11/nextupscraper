@@ -299,10 +299,17 @@ class Contact:
 
     @property
     def key(self) -> str:
-        if self.profile_url:
-            return self.profile_url.split("?")[0].rstrip("/").lower()
-        slug = re.sub(r"[^a-z0-9]+", "-", self.name.lower()).strip("-")
-        return f"{self.school_domain.lower()}|{slug}"
+        """One person at one school: the school's name plus the person's name.
+
+        Not the profile URL. Sites give one person a separate profile per role
+        (``/staff-directory/jane-doe/17`` as AD and ``/4`` as head coach), the
+        same coach can show up with a bio link on a sport page and without one
+        in the staff table, and a college can be scraped under its athletics
+        host and its own domain. All three used to become separate records.
+        The school *name* rather than the domain is what joins the last case.
+        """
+        school = _slug(self.school) or self.school_domain.lower()
+        return f"{school}|{_slug(self.name)}"
 
     @property
     def label(self) -> str:
@@ -527,6 +534,10 @@ def _association_for(school: "School") -> str | None:
     if division:
         return "NCAA"
     return None  # non-athletic record, e.g. an academic-only institution
+
+
+def _slug(value: str | None) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", (value or "").lower()).strip("-")
 
 
 def _join_unique(a: str | None, b: str | None) -> str | None:

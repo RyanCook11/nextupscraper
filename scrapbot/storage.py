@@ -162,13 +162,24 @@ class RecordStore:
             os.replace(path, backup)
             return self
         records = raw.get("leads", raw) if isinstance(raw, dict) else raw
+        collapsed = 0
         for item in records or []:
             try:
                 lead = self.record_cls.from_dict(item)
             except TypeError:
                 continue
-            self.leads[lead.key] = lead
+            existing = self.leads.get(lead.key)
+            if existing is None:
+                self.leads[lead.key] = lead
+            else:
+                # Two stored records with one identity: written under an older,
+                # narrower key, or by an older build. Overwriting would silently
+                # drop one of them, so they are merged instead.
+                self.leads[lead.key] = _merge_stored(existing, lead)
+                collapsed += 1
         log.info("loaded %d existing %s(s)", len(self.leads), self.noun)
+        if collapsed:
+            log.info("merged %d duplicate %s record(s) on load", collapsed, self.noun)
         return self
 
     def upsert(self, lead: Record) -> str:
@@ -209,6 +220,21 @@ class RecordStore:
             log.info("checkpoint: %d %s(s) saved so far", len(leads), self.noun)
         else:
             log.info("store now holds %d %s(s) -> %s", len(leads), self.noun, self.json_path)
+
+
+def _merge_stored(a: Record, b: Record) -> Record:
+    """Merge two stored records of the same identity, newest values winning.
+
+    ``merge()`` is written for "stored record + fresh scrape", so it clears the
+    departed flag. Between two *stored* records that is right only if one of
+    them is still current. If both were already gone, the person still is.
+    """
+    older, newer = sorted((a, b), key=lambda r: getattr(r, "last_seen", "") or "")
+    merged = older.merge(newer)
+    if getattr(a, "departed", False) and getattr(b, "departed", False):
+        merged.departed = True
+        merged.departed_at = min(a.departed_at or "", b.departed_at or "") or None
+    return merged
 
 
 class LeadStore(RecordStore):
@@ -265,6 +291,10 @@ class ContactStore(RecordStore):
         two is 67%, and neither is suspicious.
         """
         report = ReconcileReport()
+        # A person is one record per school, but a school can be scraped under
+        # two hosts (its athletics site and its own domain). Someone listed on
+        # either one in this run is still there.
+        seen_anywhere: set[str] = set().union(*rosters.values()) if rosters else set()
         by_domain: dict[str, list[Contact]] = {}
         for contact in self.leads.values():
             if not contact.departed:
@@ -274,7 +304,7 @@ class ContactStore(RecordStore):
             if not seen:
                 continue  # nothing parsed: says nothing about who is still there
             stored = by_domain.get(domain, [])
-            missing = [c for c in stored if c.key not in seen]
+            missing = [c for c in stored if c.key not in seen_anywhere]
             if not missing:
                 continue
             if len(stored) >= floor and len(missing) / len(stored) > max_loss:

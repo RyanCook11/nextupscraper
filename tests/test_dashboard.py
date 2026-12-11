@@ -403,3 +403,57 @@ def test_the_other_exports_are_unaffected_by_the_joined_column(client):
     for dataset, expected in (("leads", CSV_COLUMNS), ("schools", SCHOOL_COLUMNS)):
         header = client.get(f"/api/export.csv?dataset={dataset}").text.splitlines()[0]
         assert header.strip().split(",") == list(expected)
+
+
+# --- Excel download ------------------------------------------------------
+
+def _xlsx_rows(resp):
+    from openpyxl import load_workbook
+
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith(
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    )
+    wb = load_workbook(io.BytesIO(resp.content))
+    ws = wb.active
+    rows = [[("" if v is None else v) for v in row] for row in ws.iter_rows(values_only=True)]
+    return ws, rows
+
+
+def test_the_excel_download_matches_the_csv(client):
+    """Same filters, same columns, same rows: only the file format differs."""
+    for dataset in ("contacts", "schools", "leads"):
+        params = {"dataset": dataset}
+        csv_rows = list(csv.reader(io.StringIO(client.get("/api/export.csv", params=params).text)))
+        resp = client.get("/api/export.xlsx", params=params)
+        assert f"scrapbot-{dataset}.xlsx" in resp.headers["content-disposition"]
+        _ws, xlsx_rows = _xlsx_rows(resp)
+        assert xlsx_rows == csv_rows
+
+
+def test_the_excel_download_honours_filters(client):
+    resp = client.get(
+        "/api/export.xlsx", params={"dataset": "contacts", "coaches_only": True, "division": "DI"}
+    )
+    _ws, rows = _xlsx_rows(resp)
+    assert [r[0] for r in rows[1:]] == ["Chris Vance"]
+
+
+def test_the_excel_download_is_ready_to_use(client):
+    """Header frozen, filters on, and every value kept as text."""
+    ws, rows = _xlsx_rows(client.get("/api/export.xlsx", params={"dataset": "contacts"}))
+    assert ws.freeze_panes == "A2"
+    assert ws.auto_filter.ref.startswith("A1:")
+    assert all(isinstance(v, str) for row in rows for v in row)
+
+
+def test_text_that_looks_like_a_formula_stays_text(tmp_path):
+    from openpyxl import load_workbook
+
+    from scrapbot.xlsx import write_xlsx
+
+    path = tmp_path / "out.xlsx"
+    write_xlsx(path, ["name", "phones"], [{"name": "=HYPERLINK(\"x\")", "phones": "+1 919 555 0100\x0b"}])
+    ws = load_workbook(path).active
+    assert ws["A2"].value == '=HYPERLINK("x")' and ws["A2"].data_type == "s"
+    assert ws["B2"].value == "+1 919 555 0100"

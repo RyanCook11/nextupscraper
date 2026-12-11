@@ -161,6 +161,7 @@
       <option value="100">100 / page</option>
       <option value="300">300 / page</option>
     </select>
+    <a class="btn" id="xlsx" href="/api/export.xlsx" title="Excel workbook: phone numbers kept as text, header frozen, filters on">Download Excel</a>
     <a class="btn" id="csv" href="/api/export.csv">Download CSV</a>
     <button class="btn act" id="retry-all" hidden>Retry all failed</button>
   </div>
@@ -427,6 +428,7 @@ async function loadRows() {
   const csv = new URLSearchParams(p);
   csv.set("dataset", view.key);
   el("csv").href = "/api/export.csv?" + csv.toString();   // export ignores paging
+  el("xlsx").href = "/api/export.xlsx?" + csv.toString(); // same filters as the CSV
 
   p.set("sort", sortKey);
   p.set("order", sortDir < 0 ? "desc" : "asc");

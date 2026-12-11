@@ -70,8 +70,9 @@ Re-running a domain **updates** its record rather than duplicating it: scalars
 take the newest non-empty value, while emails, phones, socials and industry
 hints are unioned, so nothing found on an earlier run is lost. `first_seen` and
 `last_seen` track the record's history. Contacts merge the same way, keyed on
-the staff profile URL, so a person listed under two departments is one record
-carrying both.
+school name + person name, so a person listed under two departments, with a
+separate profile per role, or on both the athletics site and the college's own
+domain is one record carrying all of it.
 
 
 ```powershell
