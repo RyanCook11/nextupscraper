@@ -5,7 +5,8 @@ description = "Company / lead data scraper for NextUp Recruitment"
 requires-python = ">=3.10"
 dependencies = [
     "httpx>=0.27",
-    "selectolax>=0.3.21",
+    # 1.0 dropped the HTMLParser (Modest) backend the extractors use.
+    "selectolax>=0.3.21,<1.0",
     "playwright>=1.44",
     "fastapi>=0.111",
     "uvicorn[standard]>=0.30",
